@@ -1,0 +1,4 @@
+server/data/
+__pycache__/
+*.zip
+*.ipk

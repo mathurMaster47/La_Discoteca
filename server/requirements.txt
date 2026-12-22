@@ -1,0 +1,6 @@
+# La Discoteca server deps (server itself is stdlib-only; these enable features)
+yt-dlp
+demucs
+faster-whisper
+# optional, better Hindi transliteration:
+# indic-transliteration
