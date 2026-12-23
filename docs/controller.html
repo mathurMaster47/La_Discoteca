@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>La Discoteca</title>
+<style>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;min-height:100%}
+body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;color:#fff;
+ background:#050510;padding:22px 18px 40px;overflow-x:hidden}
+body:before{content:"";position:fixed;left:-30%;top:-25%;width:90vw;height:90vw;border-radius:50%;
+ background:radial-gradient(circle,rgba(255,46,136,.34),transparent 65%);filter:blur(10px);pointer-events:none}
+body:after{content:"";position:fixed;right:-35%;bottom:-30%;width:95vw;height:95vw;border-radius:50%;
+ background:radial-gradient(circle,rgba(0,209,255,.26),transparent 65%);filter:blur(10px);pointer-events:none}
+.wrap{position:relative;z-index:1;max-width:560px;margin:0 auto}
+h1{margin:10px 0 22px;text-align:center;font-size:34px;font-weight:800;letter-spacing:4px;
+ background:linear-gradient(92deg,#ff2e88,#b44dff 48%,#00d1ff);-webkit-background-clip:text;background-clip:text;color:transparent;
+ filter:drop-shadow(0 0 18px rgba(255,46,136,.45))}
+.card{background:rgba(18,18,36,.72);border:1px solid rgba(255,255,255,.09);border-radius:26px;
+ padding:20px;margin-bottom:16px;backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);
+ box-shadow:0 24px 60px rgba(0,0,0,.55),inset 0 1px 0 rgba(255,255,255,.07)}
+input[type=text]{width:100%;padding:16px 18px;border-radius:16px;border:1px solid rgba(255,255,255,.13);
+ background:rgba(5,5,16,.75);color:#fff;font-size:16px;outline:none;transition:border-color .25s,box-shadow .25s}
+input[type=text]:focus{border-color:#ff2e88;box-shadow:0 0 0 3px rgba(255,46,136,.25),0 0 24px rgba(255,46,136,.25)}
+input[type=text]::placeholder{color:rgba(255,255,255,.38)}
+.row{display:flex;gap:12px;flex-wrap:wrap;align-items:center;margin-top:16px}
+button{padding:14px 22px;border:0;border-radius:999px;color:#fff;font-size:16px;font-weight:700;cursor:pointer;
+ background:linear-gradient(92deg,#ff2e88,#b44dff);box-shadow:0 10px 30px rgba(255,46,136,.42);
+ transition:transform .18s cubic-bezier(.22,1,.36,1),box-shadow .18s,opacity .18s}
+button:active{transform:scale(.95)}
+button.alt{background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.13);box-shadow:none;font-weight:600}
+button:disabled{opacity:.45}
+.grow{flex:1}
+/* toggle */
+.toggle{display:flex;align-items:center;gap:12px;font-size:16px;font-weight:600;cursor:pointer;user-select:none}
+.toggle input{display:none}
+.track{width:56px;height:32px;border-radius:999px;background:rgba(255,255,255,.14);position:relative;transition:background .3s;flex:none}
+.track:after{content:"";position:absolute;left:4px;top:4px;width:24px;height:24px;border-radius:50%;background:#fff;
+ transition:transform .3s cubic-bezier(.22,1,.36,1)}
+.toggle input:checked + .track{background:linear-gradient(92deg,#ff2e88,#b44dff);box-shadow:0 0 18px rgba(255,46,136,.55)}
+.toggle input:checked + .track:after{transform:translateX(24px)}
+/* now playing */
+#song{font-size:22px;font-weight:800;line-height:1.3;min-height:29px}
+#artist{color:rgba(255,255,255,.55);font-size:15px;margin-top:3px;min-height:19px}
+#status{color:#ffd166;font-size:14px;margin-top:10px;min-height:18px}
+#status.err{color:#ff6b81}
+.controls{display:flex;align-items:center;justify-content:center;gap:22px;margin:20px 0 6px}
+#playBtn{width:84px;height:84px;border-radius:50%;font-size:32px;padding:0;display:flex;align-items:center;justify-content:center;
+ box-shadow:0 14px 44px rgba(255,46,136,.55),0 0 34px rgba(180,77,255,.4)}
+.round{width:54px;height:54px;border-radius:50%;padding:0;font-size:20px;display:flex;align-items:center;justify-content:center}
+input[type=range]{flex:1;-webkit-appearance:none;appearance:none;height:6px;border-radius:99px;outline:none;
+ background:linear-gradient(92deg,#ff2e88,#00d1ff);cursor:pointer}
+input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:24px;height:24px;border-radius:50%;background:#fff;
+ box-shadow:0 2px 14px rgba(0,0,0,.6),0 0 14px rgba(255,46,136,.7);border:0}
+input[type=range]::-moz-range-thumb{width:24px;height:24px;border-radius:50%;background:#fff;border:0;
+ box-shadow:0 2px 14px rgba(0,0,0,.6),0 0 14px rgba(255,46,136,.7)}
+.time{font-size:13px;color:rgba(255,255,255,.55);min-width:92px;text-align:right;font-variant-numeric:tabular-nums}
+.lbl{font-size:13px;color:rgba(255,255,255,.5);min-width:52px}
+#queue{margin-top:14px;font-size:14px;color:rgba(255,255,255,.65);line-height:1.7}
+#queue b{color:#00d1ff}
+.filelbl{display:inline-block;padding:12px 18px;border-radius:999px;background:rgba(255,255,255,.08);
+ border:1px solid rgba(255,255,255,.13);font-weight:600;cursor:pointer;font-size:15px}
+.filelbl:active{transform:scale(.96)}
+input[type=file]{display:none}
+.spin{display:inline-block;width:14px;height:14px;border:2px solid rgba(255,209,102,.3);border-top-color:#ffd166;
+ border-radius:50%;animation:sp 0.8s linear infinite;vertical-align:-2px;margin-right:8px}
+@keyframes sp{to{transform:rotate(360deg)}}
+#conn{font-size:14px;font-weight:700;padding:9px 14px;border-radius:999px;display:inline-block;
+ background:rgba(255,209,102,.12);color:#ffd166;border:1px solid rgba(255,209,102,.4);margin-bottom:14px;word-break:break-all}
+#conn.ok{background:rgba(93,255,157,.12);color:#5dff9d;border-color:rgba(93,255,157,.45)}
+#conn.bad{background:rgba(255,107,129,.12);color:#ff6b81;border-color:rgba(255,107,129,.5)}
+#setupSteps{font-size:14px;line-height:1.6;color:rgba(255,255,255,.82);margin:14px 0 0;padding-left:20px}
+#setupSteps code{color:#00d1ff;word-break:break-all}
+.serverlbl{font-size:13px;color:rgba(255,255,255,.55);margin-bottom:8px}
+@media(max-width:420px){h1{font-size:28px;letter-spacing:3px}.card{padding:16px}button{padding:13px 17px}}
+</style></head><body>
+<div class="wrap">
+<h1>LA DISCOTECA</h1>
+<div class="card">
+<div id="conn">Checking server…</div>
+<div class="serverlbl">Server address</div>
+<input id="serverInput" type="text" placeholder="http://&lt;server-ip&gt;:8765" autocomplete="off" autocapitalize="off" spellcheck="false">
+<div class="row"><button class="alt grow" onclick="saveServer()">Save &amp; test</button></div>
+<ol id="setupSteps">
+<li>Start the server on the Chromebook / Pi: <code>python3 server.py</code> (port 8765).</li>
+<li>ChromeOS: Settings → Linux → Port forwarding — remove 8765, then re-add it and make sure it is on. An old forward can look on after a Linux restart and still refuse connections.</li>
+<li>Use the Chromebook Wi-Fi IP (ChromeOS Settings → Network → Wi-Fi). Do not use the address from <code>hostname -I</code> inside Linux — that is the container NAT address and no TV or tablet can reach it.</li>
+<li>Enter <code>http://&lt;that-ip&gt;:8765</code> above, or open this page with <code>?server=http://&lt;that-ip&gt;:8765</code>.</li>
+<li>Test in this browser first: <code>http://&lt;that-ip&gt;:8765/health</code> should show <code>"ok": true</code>. If that fails, fix the IP / forwarding first.</li>
+<li>If this https page cannot reach the http server (mixed content), use the controller the server itself serves instead: <code>http://&lt;that-ip&gt;:8765/</code></li>
+</ol>
+</div>
+<div class="card">
+<input id="url" type="text" placeholder="Paste a link…" autocomplete="off" autocapitalize="off" spellcheck="false">
+<div class="row">
+<label class="toggle"><input id="karaoke" type="checkbox" checked><span class="track"></span>Karaoke</label>
+<span class="grow"></span>
+<label class="filelbl" for="file">＋ File</label>
+<input id="file" type="file" accept="audio/*">
+</div>
+<div class="row">
+<button class="grow" onclick="play(false)">▶&nbsp; Play</button>
+<button class="alt grow" onclick="play(true)">＋ Queue</button>
+</div>
+</div>
+<div class="card">
+<div id="song">—</div><div id="artist"></div><div id="status"></div>
+<div class="controls">
+<button class="alt round" onclick="restart()" aria-label="Restart">↺</button>
+<button id="playBtn" onclick="togglePlay()" aria-label="Play or pause">▶</button>
+<button class="alt round" onclick="post('/next')" aria-label="Next">⏭</button>
+</div>
+<div class="row"><input id="seek" type="range" min="0" max="1000" value="0"><span id="time" class="time">0:00 / 0:00</span></div>
+<div class="row"><span class="lbl">Volume</span><input id="vol" type="range" min="0" max="100" value="80"></div>
+<div id="queue"></div>
+</div>
+</div>
+<script>
+var state=null,seeking=false,volTimer=null;
+var SERVER='',healthOk=null;
+function normalizeServer(v){
+  v=String(v||'').replace(/\s+/g,'').replace(/\/+$/,'');
+  if(v&&v.indexOf('http://')!==0&&v.indexOf('https://')!==0)v='http://'+v;
+  return v;
+}
+function queryParam(name){
+  var q=window.location.search.replace(/^\?/,'').split('&');
+  for(var i=0;i<q.length;i++){
+    var p=q[i].split('=');
+    if(decodeURIComponent(p[0]||'')===name)return decodeURIComponent((p[1]||'').replace(/\+/g,' '));
+  }
+  return '';
+}
+(function resolveServer(){
+  var fromUrl=normalizeServer(queryParam('server'));
+  if(fromUrl){
+    SERVER=fromUrl;
+    try{localStorage.setItem('ladiscoteca_server',SERVER);}catch(e){}
+    return;
+  }
+  try{SERVER=normalizeServer(localStorage.getItem('ladiscoteca_server')||'');}catch(e){SERVER='';}
+  if(!SERVER&&(window.location.port==='8765'||(window.location.protocol==='http:'&&window.location.pathname==='/'))){
+    SERVER=window.location.protocol+'//'+window.location.host;
+  }
+})();
+function setConn(cls,text){var c=el('conn');c.className=cls;c.textContent=text;}
+function mixedHint(){
+  return (window.location.protocol==='https:'&&SERVER.indexOf('http://')===0)
+    ?' This page is https and the server is http, so the browser may be blocking it (mixed content) — try the server\'s own controller at '+SERVER+'/ instead.':'';
+}
+function checkHealth(){
+  el('serverInput').value=SERVER;
+  if(!SERVER){
+    healthOk=null;
+    setConn('','No server set — enter the server address below');
+    el('setupSteps').style.display='block';
+    return;
+  }
+  fetch(SERVER+'/health').then(function(r){return r.json()}).then(function(d){
+    if(!d||!d.ok)throw new Error('bad health');
+    healthOk=true;
+    setConn('ok','● Connected — '+SERVER);
+    el('setupSteps').style.display='none';
+  }).catch(function(){
+    healthOk=false;
+    setConn('bad','● Connection refused / blocked — '+SERVER+'.'+mixedHint());
+    el('setupSteps').style.display='block';
+  });
+}
+function saveServer(){
+  var v=normalizeServer(el('serverInput').value);
+  if(!v){setConn('','No server set — enter the server address below');return;}
+  SERVER=v;healthOk=null;
+  try{localStorage.setItem('ladiscoteca_server',SERVER);}catch(e){}
+  checkHealth();poll();
+}
+function el(id){return document.getElementById(id)}
+function post(p,body){
+  if(!SERVER){setErr('No server set — enter the server address above');return Promise.resolve();}
+  return fetch(SERVER+p,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})})
+ .then(function(r){return r.json()}).then(show).catch(function(){setErr('Connection lost')})}
+function setErr(t){var s=el('status');s.className='err';s.textContent=t}
+function play(queue){
+  var url=el('url').value.trim();
+  if(!url){el('url').focus();return}
+  post(queue?'/queue':'/play',{url:url,karaoke:el('karaoke').checked});
+  if(queue)el('url').value='';
+}
+el('url').addEventListener('keydown',function(e){if(e.key==='Enter')play(false)});
+el('file').addEventListener('change',function(){
+  var f=el('file').files[0]; if(!f)return;
+  el('status').className='';el('status').innerHTML='<span class="spin"></span>Preparing…';
+  if(!SERVER){setErr('No server set — enter the server address above');return}
+  fetch(SERVER+'/upload',{method:'POST',headers:{'X-Filename':encodeURIComponent(f.name)},body:f})
+   .then(function(r){return r.json()}).then(function(d){
+     if(d.error){setErr(d.error);return}
+     post('/play',{local_file:d.local_file,title:f.name.replace(/\.[^.]+$/,''),karaoke:el('karaoke').checked});
+   }).catch(function(){setErr('Upload failed')});
+  el('file').value='';
+});
+function togglePlay(){
+  if(!state||!state.song)return;
+  post(state.playing?'/pause':'/resume');
+}
+function restart(){post('/seek',{position:0});if(state&&!state.playing)post('/resume')}
+var seekEl=el('seek');
+seekEl.addEventListener('pointerdown',function(){seeking=true});
+seekEl.addEventListener('input',function(){
+  var dur=duration(); if(dur)el('time').textContent=fmt(dur*seekEl.value/1000)+' / '+fmt(dur);
+});
+seekEl.addEventListener('change',function(){
+  var dur=duration(); seeking=false;
+  if(dur)post('/seek',{position:dur*seekEl.value/1000});
+});
+el('vol').addEventListener('input',function(){
+  var v=el('vol').value/100;
+  clearTimeout(volTimer); volTimer=setTimeout(function(){post('/volume',{volume:v})},120);
+});
+function duration(){return (state&&state.tv&&state.tv.duration)||(state&&state.song&&state.song.duration)||0}
+function fmt(s){s=Math.max(0,Math.floor(s||0));return Math.floor(s/60)+':'+('0'+s%60).slice(-2)}
+function esc(s){return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;')}
+function show(s){
+  if(!s||s.error)return;
+  state=s;
+  el('song').textContent=s.song?s.song.title:'—';
+  el('artist').textContent=s.song?(s.song.artist||''):'';
+  var st=el('status');
+  if(s.status==='error'){st.className='err';st.textContent=s.message||'Something went wrong'}
+  else if(s.status==='processing'){st.className='';st.innerHTML='<span class="spin"></span>'+esc(s.message||'Preparing…')}
+  else{st.className='';st.textContent=''}
+  el('playBtn').textContent=s.playing?'❚❚':'▶';
+  var dur=duration();
+  if(!seeking){
+    el('time').textContent=fmt(s.position)+' / '+fmt(dur);
+    if(dur)seekEl.value=Math.min(1000,s.position/dur*1000);
+  }
+  if(document.activeElement!==el('vol'))el('vol').value=Math.round((s.volume||0)*100);
+  var q=s.queue||[];
+  el('queue').innerHTML=q.length?('<b>Up next</b><br>'+q.map(function(j,i){
+    return (i+1)+'. '+esc(j.title||j.url||'Song')}).join('<br>')):'';
+}
+function poll(){if(!SERVER)return;fetch(SERVER+'/state').then(function(r){return r.json()}).then(show).catch(function(){})}
+el('serverInput').addEventListener('keydown',function(e){if(e.key==='Enter')saveServer()});
+setInterval(poll,1000);setInterval(checkHealth,3000);checkHealth();poll();
+</script></body></html>

@@ -8,6 +8,9 @@ ROOT = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("LA_DISCOTECA_DATA", ROOT / "data"))
 DATA.mkdir(parents=True, exist_ok=True)
 PORT = int(os.environ.get("PORT", "8765"))
+VERSION = "1.1.0"
+# GitHub Pages UI origin allowed to call this LAN server (see README: mixed content).
+PAGES_ORIGIN = "https://mathurmaster47.github.io"
 LOCK = threading.Lock()
 
 STATE = {
@@ -355,6 +358,18 @@ def safe_sid(sid):
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
+    def _cors(self):
+        origin = self.headers.get("Origin", "")
+        if origin == PAGES_ORIGIN or re.fullmatch(r'http://(localhost|127\.0\.0\.1)(:\d+)?', origin or ""):
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+        else:
+            self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Filename")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        # Chrome Private Network Access: public (Pages) -> private (LAN) preflight.
+        self.send_header("Access-Control-Allow-Private-Network", "true")
+        self.send_header("Access-Control-Max-Age", "86400")
     def _send(self, code, body, ctype="application/json"):
         if isinstance(body, (dict, list)):
             body = json.dumps(body, ensure_ascii=False).encode()
@@ -363,9 +378,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Filename")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self._cors()
         self.end_headers()
         self.wfile.write(body)
     def do_OPTIONS(self): self._send(204, b"")
@@ -377,9 +390,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urllib.parse.urlparse(self.path).path
-        if path in ("/", "/index.html"):
+        if path in ("/", "/index.html", "/controller.html"):
+            # Fallback controller served by the server itself (http, same origin):
+            # use this when the https Pages controller is blocked by mixed content.
             f = ROOT / "controller.html"
             return self._send(200, f.read_bytes() if f.exists() else b"controller missing", "text/html; charset=utf-8")
+        if path == "/health":
+            return self._send(200, {"ok": True, "service": "la-discoteca",
+                                    "version": VERSION, "port": PORT,
+                                    "status": STATE["status"], "deps": STATE["deps"]})
         if path == "/state":
             return self._send(200, public_state())
         if path.startswith("/lyrics/"):
@@ -420,13 +439,13 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_response(416)
                 self.send_header("Content-Range", "bytes */%d" % size)
                 self.send_header("Content-Length", "0")
-                self.send_header("Access-Control-Allow-Origin", "*")
+                self._cors()
                 self.end_headers(); return
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("Content-Length", str(end - start + 1))
-        self.send_header("Access-Control-Allow-Origin", "*")
+        self._cors()
         if code == 206:
             self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
         self.end_headers()

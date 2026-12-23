@@ -1,11 +1,11 @@
 {
-  "id": "com.mmaster54.ladiscoteca",
-  "version": "1.0.1",
-  "type": "web",
-  "main": "index.html",
-  "title": "La Discoteca",
+  "disableBackHistoryAPI": true,
   "icon": "icon.png",
+  "id": "com.mmaster54.ladiscoteca",
   "largeIcon": "largeIcon.png",
+  "main": "index.html",
   "requiredACG": [],
-  "disableBackHistoryAPI": true
+  "title": "La Discoteca",
+  "type": "web",
+  "version": "1.1.0"
 }

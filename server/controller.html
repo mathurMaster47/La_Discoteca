@@ -64,10 +64,31 @@ input[type=file]{display:none}
 .spin{display:inline-block;width:14px;height:14px;border:2px solid rgba(255,209,102,.3);border-top-color:#ffd166;
  border-radius:50%;animation:sp 0.8s linear infinite;vertical-align:-2px;margin-right:8px}
 @keyframes sp{to{transform:rotate(360deg)}}
+#conn{font-size:14px;font-weight:700;padding:9px 14px;border-radius:999px;display:inline-block;
+ background:rgba(255,209,102,.12);color:#ffd166;border:1px solid rgba(255,209,102,.4);margin-bottom:14px;word-break:break-all}
+#conn.ok{background:rgba(93,255,157,.12);color:#5dff9d;border-color:rgba(93,255,157,.45)}
+#conn.bad{background:rgba(255,107,129,.12);color:#ff6b81;border-color:rgba(255,107,129,.5)}
+#setupSteps{font-size:14px;line-height:1.6;color:rgba(255,255,255,.82);margin:14px 0 0;padding-left:20px}
+#setupSteps code{color:#00d1ff;word-break:break-all}
+.serverlbl{font-size:13px;color:rgba(255,255,255,.55);margin-bottom:8px}
 @media(max-width:420px){h1{font-size:28px;letter-spacing:3px}.card{padding:16px}button{padding:13px 17px}}
 </style></head><body>
 <div class="wrap">
 <h1>LA DISCOTECA</h1>
+<div class="card">
+<div id="conn">Checking server…</div>
+<div class="serverlbl">Server address</div>
+<input id="serverInput" type="text" placeholder="http://&lt;server-ip&gt;:8765" autocomplete="off" autocapitalize="off" spellcheck="false">
+<div class="row"><button class="alt grow" onclick="saveServer()">Save &amp; test</button></div>
+<ol id="setupSteps">
+<li>Start the server on the Chromebook / Pi: <code>python3 server.py</code> (port 8765).</li>
+<li>ChromeOS: Settings → Linux → Port forwarding — remove 8765, then re-add it and make sure it is on. An old forward can look on after a Linux restart and still refuse connections.</li>
+<li>Use the Chromebook Wi-Fi IP (ChromeOS Settings → Network → Wi-Fi). Do not use the address from <code>hostname -I</code> inside Linux — that is the container NAT address and no TV or tablet can reach it.</li>
+<li>Enter <code>http://&lt;that-ip&gt;:8765</code> above, or open this page with <code>?server=http://&lt;that-ip&gt;:8765</code>.</li>
+<li>Test in this browser first: <code>http://&lt;that-ip&gt;:8765/health</code> should show <code>"ok": true</code>. If that fails, fix the IP / forwarding first.</li>
+<li>If this https page cannot reach the http server (mixed content), use the controller the server itself serves instead: <code>http://&lt;that-ip&gt;:8765/</code></li>
+</ol>
+</div>
 <div class="card">
 <input id="url" type="text" placeholder="Paste a link…" autocomplete="off" autocapitalize="off" spellcheck="false">
 <div class="row">
@@ -95,8 +116,67 @@ input[type=file]{display:none}
 </div>
 <script>
 var state=null,seeking=false,volTimer=null;
+var SERVER='',healthOk=null;
+function normalizeServer(v){
+  v=String(v||'').replace(/\s+/g,'').replace(/\/+$/,'');
+  if(v&&v.indexOf('http://')!==0&&v.indexOf('https://')!==0)v='http://'+v;
+  return v;
+}
+function queryParam(name){
+  var q=window.location.search.replace(/^\?/,'').split('&');
+  for(var i=0;i<q.length;i++){
+    var p=q[i].split('=');
+    if(decodeURIComponent(p[0]||'')===name)return decodeURIComponent((p[1]||'').replace(/\+/g,' '));
+  }
+  return '';
+}
+(function resolveServer(){
+  var fromUrl=normalizeServer(queryParam('server'));
+  if(fromUrl){
+    SERVER=fromUrl;
+    try{localStorage.setItem('ladiscoteca_server',SERVER);}catch(e){}
+    return;
+  }
+  try{SERVER=normalizeServer(localStorage.getItem('ladiscoteca_server')||'');}catch(e){SERVER='';}
+  if(!SERVER&&(window.location.port==='8765'||(window.location.protocol==='http:'&&window.location.pathname==='/'))){
+    SERVER=window.location.protocol+'//'+window.location.host;
+  }
+})();
+function setConn(cls,text){var c=el('conn');c.className=cls;c.textContent=text;}
+function mixedHint(){
+  return (window.location.protocol==='https:'&&SERVER.indexOf('http://')===0)
+    ?' This page is https and the server is http, so the browser may be blocking it (mixed content) — try the server\'s own controller at '+SERVER+'/ instead.':'';
+}
+function checkHealth(){
+  el('serverInput').value=SERVER;
+  if(!SERVER){
+    healthOk=null;
+    setConn('','No server set — enter the server address below');
+    el('setupSteps').style.display='block';
+    return;
+  }
+  fetch(SERVER+'/health').then(function(r){return r.json()}).then(function(d){
+    if(!d||!d.ok)throw new Error('bad health');
+    healthOk=true;
+    setConn('ok','● Connected — '+SERVER);
+    el('setupSteps').style.display='none';
+  }).catch(function(){
+    healthOk=false;
+    setConn('bad','● Connection refused / blocked — '+SERVER+'.'+mixedHint());
+    el('setupSteps').style.display='block';
+  });
+}
+function saveServer(){
+  var v=normalizeServer(el('serverInput').value);
+  if(!v){setConn('','No server set — enter the server address below');return;}
+  SERVER=v;healthOk=null;
+  try{localStorage.setItem('ladiscoteca_server',SERVER);}catch(e){}
+  checkHealth();poll();
+}
 function el(id){return document.getElementById(id)}
-function post(p,body){return fetch(p,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})})
+function post(p,body){
+  if(!SERVER){setErr('No server set — enter the server address above');return Promise.resolve();}
+  return fetch(SERVER+p,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})})
  .then(function(r){return r.json()}).then(show).catch(function(){setErr('Connection lost')})}
 function setErr(t){var s=el('status');s.className='err';s.textContent=t}
 function play(queue){
@@ -109,7 +189,8 @@ el('url').addEventListener('keydown',function(e){if(e.key==='Enter')play(false)}
 el('file').addEventListener('change',function(){
   var f=el('file').files[0]; if(!f)return;
   el('status').className='';el('status').innerHTML='<span class="spin"></span>Preparing…';
-  fetch('/upload',{method:'POST',headers:{'X-Filename':encodeURIComponent(f.name)},body:f})
+  if(!SERVER){setErr('No server set — enter the server address above');return}
+  fetch(SERVER+'/upload',{method:'POST',headers:{'X-Filename':encodeURIComponent(f.name)},body:f})
    .then(function(r){return r.json()}).then(function(d){
      if(d.error){setErr(d.error);return}
      post('/play',{local_file:d.local_file,title:f.name.replace(/\.[^.]+$/,''),karaoke:el('karaoke').checked});
@@ -157,6 +238,7 @@ function show(s){
   el('queue').innerHTML=q.length?('<b>Up next</b><br>'+q.map(function(j,i){
     return (i+1)+'. '+esc(j.title||j.url||'Song')}).join('<br>')):'';
 }
-function poll(){fetch('/state').then(function(r){return r.json()}).then(show).catch(function(){})}
-setInterval(poll,1000);poll();
+function poll(){if(!SERVER)return;fetch(SERVER+'/state').then(function(r){return r.json()}).then(show).catch(function(){})}
+el('serverInput').addEventListener('keydown',function(e){if(e.key==='Enter')saveServer()});
+setInterval(poll,1000);setInterval(checkHealth,3000);checkHealth();poll();
 </script></body></html>
