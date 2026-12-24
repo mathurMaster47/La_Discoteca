@@ -8,10 +8,10 @@
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 html,body{margin:0;min-height:100%}
 body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;color:#fff;
- background:#050510;padding:22px 18px 40px;padding-bottom:calc(40px + env(safe-area-inset-bottom,0px));overflow-x:hidden}
-body:before{content:"";position:fixed;left:-30%;top:-25%;width:90vw;height:90vw;border-radius:50%;
+ background:#050510;padding:22px 18px 40px;padding-bottom:calc(40px + env(safe-area-inset-bottom,0px));padding-left:calc(18px + env(safe-area-inset-left,0px));padding-right:calc(18px + env(safe-area-inset-right,0px));overflow-x:hidden}
+body:before{will-change:transform;content:"";position:fixed;left:-30%;top:-25%;width:90vw;height:90vw;border-radius:50%;
  background:radial-gradient(circle,rgba(255,46,136,.34),transparent 65%);pointer-events:none}
-body:after{content:"";position:fixed;right:-35%;bottom:-30%;width:95vw;height:95vw;border-radius:50%;
+body:after{will-change:transform;content:"";position:fixed;right:-35%;bottom:-30%;width:95vw;height:95vw;border-radius:50%;
  background:radial-gradient(circle,rgba(0,209,255,.26),transparent 65%);pointer-events:none}
 .wrap{position:relative;z-index:1;max-width:560px;margin:0 auto}
 h1{animation:glow 5s ease-in-out infinite alternate;display:table;margin:10px auto 22px;text-align:center;text-indent:4px;white-space:nowrap;font-size:34px;font-weight:800;letter-spacing:4px;
@@ -70,9 +70,11 @@ button:disabled:active{transform:none}
 #playBtn svg{width:34px;height:34px;margin-left:4px}
 #playBtn.playing svg{margin-left:0}
 .round svg{width:24px;height:24px}
-input[type=range]{flex:1;min-width:0;-webkit-appearance:none;appearance:none;height:6px;border-radius:99px;outline:none;
- background:linear-gradient(92deg,#ff2e88,#00d1ff);cursor:pointer}
-input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:24px;height:24px;border-radius:50%;background:#fff;
+input[type=range]{flex:1;min-width:0;-webkit-appearance:none;appearance:none;height:30px;border-radius:99px;outline:none;
+ background:linear-gradient(92deg,#ff2e88,#00d1ff) center/100% 6px no-repeat;cursor:pointer}
+input[type=range]::-moz-range-track{height:6px;border-radius:99px;background:transparent}
+input[type=range]::-webkit-slider-runnable-track{height:6px;border-radius:99px;background:transparent}
+input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:24px;height:24px;margin-top:-9px;border-radius:50%;background:#fff;
  box-shadow:0 2px 14px rgba(0,0,0,.6),0 0 14px rgba(255,46,136,.7);border:0}
 input[type=range]::-moz-range-thumb{width:24px;height:24px;border-radius:50%;background:#fff;border:0;
  box-shadow:0 2px 14px rgba(0,0,0,.6),0 0 14px rgba(255,46,136,.7)}
@@ -84,7 +86,7 @@ input[type=range]::-moz-range-thumb{width:24px;height:24px;border-radius:50%;bac
 .qtitle{flex:1;min-width:0;margin-right:10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .qremove{flex:none;padding:10px 13px;min-height:40px;font-size:14px;background:rgba(255,255,255,.08);
  border:1px solid rgba(255,255,255,.16);box-shadow:none;font-weight:600}
-#clearQueue{margin-top:10px;padding:9px 16px;font-size:14px}
+#clearQueue{margin-top:10px;padding:12px 18px;min-height:44px;font-size:14px}
 .filelbl{display:inline-block;padding:13px 18px;border-radius:999px;background:rgba(255,255,255,.08);
  border:1px solid rgba(255,255,255,.13);font-weight:600;cursor:pointer;font-size:15px}
 .filelbl:active{transform:scale(.96)}
@@ -102,8 +104,8 @@ body:after{animation:drift 18s ease-in-out infinite alternate-reverse}
 .card{transition:border-color .4s,box-shadow .4s}
 #song{text-shadow:0 0 22px rgba(180,77,255,.45)}
 body.connected #setupSteps{display:none}
-body.connected:not(.showSetup) #setupBox,body.connected:not(.showSetup) #setupSteps{display:none!important}
-#setupToggle{display:none;margin-bottom:14px;padding:8px 14px;font-size:13px}
+body.connected:not(.showSetup) #setupBox,body.connected:not(.showSetup) #setupSteps,body.connected:not(.showSetup) #pinRow{display:none!important}
+#setupToggle{display:none;margin-bottom:14px;padding:11px 16px;min-height:40px;font-size:13px}
 body.connected #setupToggle{display:inline-block}
 body.hidden:before,body.hidden:after{-webkit-animation-play-state:paused;animation-play-state:paused}
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
@@ -148,13 +150,14 @@ input[type=file]:focus:not(:focus-visible) + .filelbl{outline:none}
  .row>*{margin-right:10px}.row>*:last-child{margin-right:0}.lyrrow>*{margin-right:0}
  .lyrrow .lbl{font-size:12px}.lyrrow .sbtn{padding:10px 9px;min-width:40px;min-height:40px}
  .offsetval{min-width:44px}}
+@media(max-width:360px){h1{font-size:24px;letter-spacing:2px;text-indent:2px}}
 </style></head><body>
 <div class="wrap">
 <h1>LA DISCOTECA</h1>
 <div class="card">
 <div id="conn" aria-live="polite">Checking server…</div>
 <div id="connDetail"></div>
-<button class="alt" id="setupToggle" onclick="document.body.classList.toggle('showSetup')">Server</button>
+<button class="alt" id="setupToggle" aria-expanded="false" aria-controls="setupBox" onclick="var o=document.body.classList.toggle('showSetup');this.setAttribute('aria-expanded',o?'true':'false')">Server</button>
 <div id="setupBox">
 <div class="serverlbl">Server address</div>
 <input id="serverInput" type="text" aria-label="Server address" placeholder="https://&lt;name&gt;.ts.net" autocomplete="off" autocapitalize="off" spellcheck="false">
@@ -197,7 +200,7 @@ input[type=file]:focus:not(:focus-visible) + .filelbl{outline:none}
 <button class="alt round" id="nextBtn" onclick="nextSong()" aria-label="Next" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5v14l9-7zM15 5h3.5v14H15z"/></svg></button>
 </div>
 <div class="row"><input id="seek" type="range" min="0" max="1000" value="0" aria-label="Seek" disabled><span id="time" class="time">0:00 / 0:00</span></div>
-<div class="row"><span class="lbl">Volume</span><input id="vol" type="range" min="0" max="100" value="80" aria-label="Volume"><span id="volPct" class="offsetval">80%</span></div>
+<div class="row"><label class="lbl" for="vol">Volume</label><input id="vol" type="range" min="0" max="100" value="80" aria-label="Volume"><span id="volPct" class="offsetval">80%</span></div>
 <div class="row lyrrow"><span class="lbl">Lyrics</span>
 <button class="sbtn" onclick="nudgeOffset(-0.5)" aria-label="Lyrics later">−0.5s</button>
 <span id="offsetVal" class="offsetval">0.0s</span>
@@ -208,7 +211,7 @@ input[type=file]:focus:not(:focus-visible) + .filelbl{outline:none}
 <div class="card" id="libraryCard">
 <div class="sect">★ Favourites</div><div id="favourites"><div class="empty">Nothing yet — tap ☆ on a song.</div></div>
 <div class="sect" style="margin-top:18px">Recent</div><div id="history"><div class="empty">Songs you play will show here.</div></div>
-<div class="row"><button class="alt" id="clearHistoryBtn" onclick="clearHistory()">Clear recent</button></div>
+<div class="row"><button class="alt" id="clearHistoryBtn" style="display:none" onclick="clearHistory()">Clear recent</button></div>
 </div>
 </div>
 <script>
@@ -438,6 +441,7 @@ function refreshPinUI(msg){
   if(msg!==undefined)el('pinMsg').textContent=msg;
 }
 function handlePin401(err){
+  document.body.classList.remove('connected'); /* PIN box must be visible */
   var wasBlocked=pinBlocked;
   pinRequired=true;pinValidated=false;pinBlocked=true;
   refreshPinUI(err.fix+(storageOk?'':'\nNote: this browser will not remember the PIN, so you may be asked again.'));
@@ -508,7 +512,7 @@ function checkHealth(){
     pinRequired=!!d.pin_required;
     if(!pinRequired&&pinBlocked){pinBlocked=false;poll();}
     if(pinRequired&&!PIN){
-      pinBlocked=true;
+      pinBlocked=true;document.body.classList.remove('connected');
       var pe=httpError(401,{error:'pin required'});
       setConn('bad','● PIN needed — '+SERVER,pe.fix);
       el('setupSteps').style.display='none';
@@ -605,7 +609,7 @@ function renderStatus(){
     st.innerHTML='<span class="spin"></span>'+esc(s.message||'Preparing…');
     return;
   }
-  if(s&&s.status==='playing'&&s.message){
+  if(s&&(s.status==='playing'||s.status==='paused')&&s.message){
     st.className='proc';
     st.innerHTML='<span class="spin"></span>'+esc(s.message);
     return;
@@ -1031,7 +1035,7 @@ el('vol').addEventListener('input',function(){
 });
 function paintRange(input,pct){
   pct=Math.max(0,Math.min(100,pct||0));
-  input.style.background='linear-gradient(92deg,#ff2e88 0%,#b44dff '+pct+'%,rgba(255,255,255,.14) '+pct+'%)';
+  input.style.background='linear-gradient(92deg,#ff2e88 0%,#b44dff '+pct+'%,rgba(255,255,255,.14) '+pct+'%) center/100% 6px no-repeat';
 }
 function duration(){
   var d=(state&&state.tv&&state.tv.duration)||(state&&state.song&&state.song.duration)||0;

@@ -105,18 +105,17 @@ body.paused .pad.lit{-webkit-animation-play-state:paused;animation-play-state:pa
 .knob:after{content:"";position:absolute;left:50%;top:3px;width:4px;height:13px;margin-left:-2px;border-radius:2px;
  background:#ff2e88;box-shadow:0 0 9px rgba(255,46,136,.95)}
 .knobCol.r .knob:after{background:#00d1ff;box-shadow:0 0 9px rgba(0,209,255,.95)}
-.knobLbl{font-size:10px;letter-spacing:2px;color:rgba(255,255,255,.48);margin-bottom:3px}
 .vuCol{display:flex;flex-direction:column;align-items:center}
 .knob.big{width:46px;height:46px;margin-top:2px}
 .knob.big:after{background:#b44dff;box-shadow:0 0 9px rgba(180,77,255,.95);height:16px}
 .vuWrap{display:flex;align-items:flex-end;padding-top:8px}
 .vu{display:flex;flex-direction:column-reverse;margin:0 4px}
-.seg{transition:opacity .18s;width:15px;height:8px;margin-top:4px;border-radius:2px;background:#2bff88;opacity:.22;
-}
+.seg{transition:opacity .18s;width:15px;height:8px;margin-top:4px;border-radius:2px;background:#2bff88;opacity:.22}
+.seg.lit{-webkit-animation:vu .55s ease-in-out infinite alternate;animation:vu .55s ease-in-out infinite alternate;box-shadow:0 0 8px rgba(43,255,136,.55)}
 .seg:nth-child(6),.seg:nth-child(7){background:#ffd166}
 .seg:nth-child(8){background:#ff4757}
-@-webkit-keyframes vu{from{opacity:.16}to{opacity:1}}
-@keyframes vu{from{opacity:.16}to{opacity:1}}
+@-webkit-keyframes vu{from{opacity:.45}to{opacity:1}}
+@keyframes vu{from{opacity:.45}to{opacity:1}}
 body.paused .seg{-webkit-animation-play-state:paused;animation-play-state:paused;opacity:.22}
 #eq{text-align:center;height:42px;transition:opacity .3s}
 #eq span{display:inline-block;width:5px;height:38px;margin:0 2px;border-radius:3px;vertical-align:bottom;
@@ -219,6 +218,13 @@ body.paused #eq span{-webkit-animation-play-state:paused;animation-play-state:pa
  .xCap{height:30px;margin-top:-15px}
  #connDetail{top:98px;font-size:21px}
  #status{font-size:22px;bottom:calc(32vmin + 176px)}
+ #settings{padding:24px 30px}
+ #settings h2{font-size:28px;margin-bottom:12px}
+ #settings .lbl{font-size:18px;margin:10px 0 6px}
+ #settings input{font-size:24px;padding:11px}
+ #settings ol{font-size:18px;line-height:1.4;margin:14px 8px 2px}
+ #settings .hint{font-size:18px;margin-top:12px}
+ #pinMsg{font-size:20px;margin-top:12px}
 }
 @media(max-height:600px){
  #title{font-size:26px;top:10px;letter-spacing:4px;text-indent:4px}
@@ -229,7 +235,7 @@ body.paused #eq span{-webkit-animation-play-state:paused;animation-play-state:pa
  .disc{width:29vmin;height:29vmin}
  .platterWrap{padding:10px}
  .pads{margin-top:10px}.pad{height:21px;margin-bottom:6px;border-radius:7px}
- .knob{width:24px;height:24px;margin:4px 0 2px}.knobLbl{display:none}
+ .knob{width:24px;height:24px;margin:4px 0 2px}
  .vuWrap{padding-top:5px}.seg{height:5px;margin-top:3px}
  .knob.big{width:28px;height:28px}.knob.big:after{height:9px}
  #eq{height:24px}#eq span{height:21px}
@@ -252,6 +258,9 @@ body.paused #eq span{-webkit-animation-play-state:paused;animation-play-state:pa
  #mixer{width:19vw;margin:0 12px;padding:2px 10px 0}
  #deck{padding:20px 20px 16px}
  #lyrics{left:6vw;right:6vw;bottom:calc(33vmin + 196px)}
+ #title{font-size:30px;letter-spacing:4px;text-indent:4px}
+ #song{font-size:22px;top:64px}
+ #conn,#nextUp{max-width:20vw}
  .knob{width:30px;height:30px}
  .fader{height:90px}
 }
@@ -264,15 +273,23 @@ body.paused #eq span{-webkit-animation-play-state:paused;animation-play-state:pa
  #deck{padding:16px 14px 12px;border-radius:22px;max-width:calc(100vw - 24px);box-sizing:border-box}
  .platterWrap{padding:10px}
  #mixer{width:18vw;margin:0 8px;padding:0 6px}
- .knob{width:23px;height:23px}.knobLbl{display:none}
+ .knob{width:23px;height:23px}.knobCol{display:none}
  .seg{width:9px;height:5px}
- #eq{height:26px}#eq span{width:4px;height:23px;margin:0 1px}
- .fader{height:66px}.faderCap{width:34px;margin-left:-17px}
+ #eq{height:26px}#eq span{width:3px;height:23px;margin:0 1px}
+ .fader{height:66px}.faderCap{width:26px;margin-left:-13px}
  .pads{margin-top:11px}.pad{height:23px;margin-bottom:6px;border-radius:7px}
  #lyrics{left:5vw;right:5vw;top:142px;bottom:calc(30vw + 168px)}
  .line .orig{font-size:28px}.line .translit{font-size:20px}.line .trans{font-size:18px}
  #connDetail{top:142px;font-size:17px}
  #status{font-size:18px;bottom:calc(30vw + 158px)}
+}
+@media(max-width:480px){
+ #title{font-size:23px;letter-spacing:3px;text-indent:3px}
+ #song{font-size:18px}
+ .disc{width:25vw;height:25vw}
+ #mixer{width:22vw}
+ #lyrics{bottom:calc(28vw + 168px)}
+ #status{bottom:calc(28vw + 158px)}
 }
 @media(max-width:720px) and (max-height:600px){
  #title{top:50px;font-size:23px}
@@ -282,7 +299,7 @@ body.paused #eq span{-webkit-animation-play-state:paused;animation-play-state:pa
 }
 body.hidden .disc,body.hidden .shine,body.hidden .jogRing,body.hidden #eq span,body.hidden .seg,body.hidden .pad.lit{-webkit-animation-play-state:paused;animation-play-state:paused}
 @media(prefers-reduced-motion:reduce){.disc,.shine,.jogRing,#eq span,.seg,.pad.lit{-webkit-animation:none;animation:none}}
-.line:not(.active) .translit,.line:not(.active) .trans{opacity:.35}
+.line:not(.active) .translit,.line:not(.active) .trans{opacity:.55}
 </style></head><body class="paused idle">
 <div id="bg"></div>
 <div id="deck"><div class="deckSide" id="sideL"><div class="platterWrap"><div class="jogRing"></div><div id="discL" class="disc"><div class="marker"></div></div><div class="shine"></div></div><div class="pads"><div class="pad lit" style="-webkit-animation-delay:-0.00s;animation-delay:-0.00s"></div><div class="pad"></div><div class="pad alt"></div><div class="pad lit" style="-webkit-animation-delay:-0.57s;animation-delay:-0.57s"></div><div class="pad"></div><div class="pad alt lit" style="-webkit-animation-delay:-0.95s;animation-delay:-0.95s"></div><div class="pad"></div><div class="pad"></div></div></div><div id="mixer"><div class="knobRow"><div class="knobCol l"><div class="knob" style="-webkit-transform:rotate(38deg);transform:rotate(38deg)"></div><div class="knob" style="-webkit-transform:rotate(-22deg);transform:rotate(-22deg)"></div><div class="knob" style="-webkit-transform:rotate(55deg);transform:rotate(55deg)"></div></div><div class="vuCol"><div class="knob big" id="knobMaster" style="-webkit-transform:rotate(24deg);transform:rotate(24deg)"></div><div class="vuWrap"><div class="vu"><div class="seg" style="-webkit-animation-delay:-0.00s;animation-delay:-0.00s"></div><div class="seg" style="-webkit-animation-delay:-0.09s;animation-delay:-0.09s"></div><div class="seg" style="-webkit-animation-delay:-0.18s;animation-delay:-0.18s"></div><div class="seg" style="-webkit-animation-delay:-0.27s;animation-delay:-0.27s"></div><div class="seg" style="-webkit-animation-delay:-0.36s;animation-delay:-0.36s"></div><div class="seg" style="-webkit-animation-delay:-0.45s;animation-delay:-0.45s"></div><div class="seg" style="-webkit-animation-delay:-0.54s;animation-delay:-0.54s"></div><div class="seg" style="-webkit-animation-delay:-0.63s;animation-delay:-0.63s"></div></div><div class="vu"><div class="seg" style="-webkit-animation-delay:-0.31s;animation-delay:-0.31s"></div><div class="seg" style="-webkit-animation-delay:-0.40s;animation-delay:-0.40s"></div><div class="seg" style="-webkit-animation-delay:-0.49s;animation-delay:-0.49s"></div><div class="seg" style="-webkit-animation-delay:-0.58s;animation-delay:-0.58s"></div><div class="seg" style="-webkit-animation-delay:-0.67s;animation-delay:-0.67s"></div><div class="seg" style="-webkit-animation-delay:-0.76s;animation-delay:-0.76s"></div><div class="seg" style="-webkit-animation-delay:-0.85s;animation-delay:-0.85s"></div><div class="seg" style="-webkit-animation-delay:-0.94s;animation-delay:-0.94s"></div></div></div></div><div class="knobCol r"><div class="knob" style="-webkit-transform:rotate(-40deg);transform:rotate(-40deg)"></div><div class="knob" style="-webkit-transform:rotate(26deg);transform:rotate(26deg)"></div><div class="knob" style="-webkit-transform:rotate(12deg);transform:rotate(12deg)"></div></div></div><div id="eq"></div><div class="faderRow"><div class="fader"><div class="faderCap" id="faderVol" style="top:20%"></div></div><div class="fader r"><div class="faderCap" id="faderOff" style="top:50%"></div></div></div><div class="xWrap"><div class="xFader"><div class="xCap" id="xCap" style="left:0%"></div></div></div></div><div class="deckSide" id="sideR"><div class="platterWrap"><div class="jogRing"></div><div id="discR" class="disc"><div class="marker"></div></div><div class="shine"></div></div><div class="pads"><div class="pad"></div><div class="pad lit" style="-webkit-animation-delay:-0.19s;animation-delay:-0.19s"></div><div class="pad alt"></div><div class="pad"></div><div class="pad lit" style="-webkit-animation-delay:-0.76s;animation-delay:-0.76s"></div><div class="pad alt"></div><div class="pad lit" style="-webkit-animation-delay:-1.14s;animation-delay:-1.14s"></div><div class="pad"></div></div></div></div>
@@ -686,7 +703,7 @@ function renderStatus(){
     setStatus('Press OK on the remote to start the sound.','info');
     return;
   }
-  if(serverStatus==='playing'&&serverMessage){setStatus(serverMessage,'proc');return;}
+  if((serverStatus==='playing'||serverStatus==='paused')&&serverMessage){setStatus(serverMessage,'proc');return;}
   if(localStatus&&Date.now()<localStatus.until){
     setStatus(localStatus.text,localStatus.cls);
     return;
@@ -828,7 +845,7 @@ function deckState(s){
   deckSet('xCap','left',Math.max(2,Math.min(98,Math.round(prog*100)))+'%');
   var lit=s.playing?Math.round(vol*8):0;
   if(deckCache.vu!==lit){deckCache.vu=lit;var segs=document.getElementsByClassName('seg');
-    for(var i=0;i<segs.length;i++)segs[i].style.opacity=((i%8)<lit)?'1':'.16';}
+    for(var i=0;i<segs.length;i++){var on=(i%8)<lit;segs[i].style.opacity=on?'1':'.16';segs[i].className='seg'+(on?' lit':'');}}
   var q=(s.queue&&s.queue.length)||0;
   var padKey=q+'|'+Math.round(prog*8);
   if(deckCache.q!==padKey){deckCache.q=padKey;var pads=document.getElementsByClassName('pad');

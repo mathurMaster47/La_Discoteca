@@ -27,9 +27,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for i in 0..n {
         for ch in 0..2 {
             let o = i * 8 + ch * 4;
-            audio[ch][i] = f32::from_le_bytes(raw[o..o + 4].try_into().unwrap());
+            let s = f32::from_le_bytes(raw[o..o + 4].try_into().unwrap());
+            // NaN/Inf samples would poison the whole spectrogram.
+            audio[ch][i] = if s.is_finite() { s } else { 0.0 };
         }
     }
+    drop(raw); // 63MB/3min: do not hold it through inference
     let win: Vec<f32> = (0..N_FFT)
         .map(|i| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / (N_FFT - 1) as f32).cos())
         .collect();
@@ -50,7 +53,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     } else if idx - pad < n {
                         audio[ch][idx - pad]
                     } else {
-                        audio[ch][n - 1 - ((idx - pad - n).min(n - 1))]
+                        // Reflect (n-2, n-3, ...), matching np.pad reflect
+                        // in mdx_strip.py; was edge-repeat (n-1, n-2, ...).
+                        let k = idx - pad - n;
+                        audio[ch][n.saturating_sub(2 + k.min(n.saturating_sub(2)))]
                     };
                     Complex::new(s * win[i], 0.0)
                 })
@@ -64,6 +70,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let env = ort::init().build()?;
     let mut session = Session::builder(&env)?
         .with_optimization_level(GraphOptimizationLevel::Level3)?
+        // Mem-pattern pre-plans a whole-graph allocation; off measured
+        // lower RSS and faster in Python ONNX on the Chromebook. (No
+        // arena toggle in ort rc10 builder; server prefers Python MDX
+        // with arena off when free RAM is low.)
+        .with_memory_pattern(false)?
         .with_parallel_execution(false)?
         .with_intra_threads(threads)?
         .with_inter_threads(1)?
@@ -96,11 +107,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     x[idx(1,b,t)] = spec[0][b][s + t].im;
                     x[idx(2,b,t)] = spec[1][b][s + t].re;
                     x[idx(3,b,t)] = spec[1][b][s + t].im;
+                } else {
+                    // Zero-pad a partial tail chunk; x is reused, so stale
+                    // values from the previous chunk must not leak in.
+                    x[idx(0,b,t)] = 0.0;
+                    x[idx(1,b,t)] = 0.0;
+                    x[idx(2,b,t)] = 0.0;
+                    x[idx(3,b,t)] = 0.0;
                 }
             }
         }
         let outputs = session.run(ort::inputs![Tensor::from_array(([1usize,4,DIM_F,DIM_T], x.clone()))?])?;
         let (_shape, y) = outputs[0].try_extract_tensor::<f32>()?;
+        if y.len() < 4 * DIM_F * DIM_T {
+            return Err(format!("model output too small: {} values", y.len()).into());
+        }
         // Skip first 3 bins (~<32Hz): predicted sub-bass must not cancel kick.
         for b in 3..DIM_F {
             for t in 0..DIM_T {
@@ -117,6 +138,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         eprintln!("chunk {} done", s);
     }
+    drop(spec); // spectrogram no longer needed; free before istft buffers
+    drop(x);
+    drop(session);
     for ch in 0..2 {
         for b in 0..DIM_F {
             for f in 0..frames {
@@ -152,20 +176,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut peak = 0f32;
     for ch in 0..2 {
         for i in 0..n {
-            out[ch][pad + i] = audio[ch][i]
+            let v = audio[ch][i]
                 - compensate * out[ch][pad + i] / norm[pad + i].max(1e-8);
+            out[ch][pad + i] = if v.is_finite() { v } else { 0.0 };
             peak = peak.max(out[ch][pad + i].abs());
         }
     }
     // Peak-scale instead of hard clipping drum transients.
     let gain = if peak > 0.99 { 0.99 / peak } else { 1.0 };
-    let mut bytes = Vec::with_capacity(n * 8);
+    // Stream out in 64KB blocks, not a second full-size byte buffer.
+    let mut stdout = std::io::BufWriter::new(std::io::stdout());
+    let mut bytes = Vec::with_capacity(65536);
     for i in 0..n {
         for ch in 0..2 {
             bytes.extend_from_slice(&(out[ch][pad + i] * gain).to_le_bytes());
         }
+        if bytes.len() >= 65536 {
+            stdout.write_all(&bytes)?;
+            bytes.clear();
+        }
     }
-    let mut stdout = std::io::BufWriter::new(std::io::stdout());
     stdout.write_all(&bytes)?;
     stdout.flush()?;
     Ok(())

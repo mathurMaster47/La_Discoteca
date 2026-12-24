@@ -37,7 +37,7 @@ if not 1 <= PORT <= 65535:
     # PORT=0 binds a random ephemeral port while start.sh/Funnel wait on the
     # configured one; >65535 died later with a bare OverflowError.
     _fatal_env("PORT=%d" % PORT, "is not a usable port (1-65535)")
-VERSION = "1.4.3"
+VERSION = "1.4.4"
 STARTED_AT = time.time()
 PIN = os.environ.get("LA_DISCOTECA_PIN", "").strip()
 def _env_gb(name, default):
@@ -77,6 +77,12 @@ WATCHDOG_END_GRACE_S = 15    # playing past duration+this => advance/stop
 WATCHDOG_FROZEN_S = 600      # frozen (TV gone) this long => advance/stop
 PIN_MAX_FAILURES = 10        # wrong-PIN attempts per client IP ...
 PIN_WINDOW_S = 300           # ... within this window, then 429 until it slides
+LYRICS_WAIT_S = 60           # hold playback for lyrics at most this long
+# Hold for vocal stripping long enough for ~realtime MDX on a normal song
+# (duration*1.6+30, capped); user Resume/Next/Pause overrides at any time.
+STRIP_WAIT_MAX_S = 1200
+MDX_MIN_FREE_MB = 350        # MDX may attempt with little free RAM (see below)
+DEMUCS_MIN_FREE_MB = 1200    # PyTorch/Demucs needs far more headroom
 UPLOAD_MAX_BYTES = 200 * 1024 * 1024
 INBOX_MAX_BYTES = _env_gb("LA_DISCOTECA_INBOX_GB", "2")
 UPLOAD_DISK_RESERVE_BYTES = 200 * 1024 * 1024  # keep this much free after an upload
@@ -121,6 +127,7 @@ SEARCH_LOCK = threading.Lock()  # one yt-dlp search/playlist expansion at a time
 STRIP_LOCK = threading.Lock()  # one background Demucs at a time
 _STRIPPING = {}  # sid -> instance with a background strip queued/running
 _PREFETCHING = set()
+_prefetch_gen = [0]  # bumped when the prefetched queue head is removed
 _qid=[0]
 _CLEANUP_LOCK = threading.Lock()  # one eviction scan at a time
 _STREAMS = {}  # sid -> open audio streams; eviction must skip these
@@ -260,6 +267,11 @@ STATE = {
     # +offset = lyrics shown earlier (use when lyrics lag the singing).
     "lyrics_offset": _clamp_float(_SETTINGS.get("lyrics_offset"), -10, 10, 0),
     "queue": [],
+    # Pause-until-ready hold: status stays "paused" (existing UIs hold the
+    # TV correctly) and these flags say why. Cleared individually as each
+    # becomes ready / times out; playback starts when both are clear.
+    "waiting_lyrics": False,
+    "waiting_strip": False,
     "command_seq": 0,
     "command": None,           # {type, value, seq} latest, for old TV clients
     "commands": [],            # ring of recent commands, for newer clients
@@ -272,6 +284,10 @@ STATE = {
     "_play_seq": 0,
     "_processing_key": None,
     "_processing_karaoke": True,
+    "_wait_instance": None,
+    "_lyrics_wait_deadline": 0.0,
+    "_strip_wait_deadline": 0.0,
+    "_wait_release_message": "",
 }
 
 def deps():
@@ -375,10 +391,103 @@ def public_state(mutate=True):
         for k in list(s):
             if k.startswith("_") or k in ("job_seq", "failures"):
                 s.pop(k, None)
+        s["waiting_lyrics"] = bool(STATE.get("waiting_lyrics"))
+        s["waiting_strip"] = bool(STATE.get("waiting_strip"))
+        s["waiting"] = s["waiting_lyrics"] or s["waiting_strip"]
+        _waits = []
+        if s["waiting_lyrics"]:
+            _waits.append(max(0.0, STATE.get("_lyrics_wait_deadline", 0) - mono()))
+        if s["waiting_strip"]:
+            _waits.append(max(0.0, STATE.get("_strip_wait_deadline", 0) - mono()))
+        # Countdown to the timeout fallback (ready sooner releases earlier).
+        s["wait_timeout_remaining_s"] = round(max(_waits), 1) if _waits else 0
         s["tv_seen_age_s"] = round(mono() - STATE["_tv_seen_mono"], 1) if STATE.get("_tv_seen_mono") else None
         s["position_frozen"] = bool(STATE.get("_pos_frozen")
                                     or (not mutate and STATE["playing"] and _tv_stale()))
         return s
+
+def _clear_wait_locked():
+    """Caller holds LOCK. Cancel any pause-until-ready hold (user override,
+    next/play, advance, error). Does not change status/playing itself."""
+    STATE["waiting_lyrics"] = False
+    STATE["waiting_strip"] = False
+    STATE["_wait_instance"] = None
+    STATE["_lyrics_wait_deadline"] = 0.0
+    STATE["_strip_wait_deadline"] = 0.0
+    STATE["_wait_release_message"] = ""
+
+def _wait_message_locked():
+    if STATE.get("waiting_lyrics") and STATE.get("waiting_strip"):
+        return "Waiting for lyrics and vocal stripping…"
+    if STATE.get("waiting_lyrics"):
+        return "Waiting for lyrics…"
+    if STATE.get("waiting_strip"):
+        return "Stripping vocals… waiting to start"
+    return ""
+
+def _update_wait_locked(now=None):
+    """Caller holds LOCK. Clear each wait as it becomes ready or times
+    out; when both are clear, start playback. Returns True if released.
+    Called by the waiter thread (0.25s) and the watchdog (5s), so a dead
+    waiter can never leave a song paused forever."""
+    if not (STATE.get("waiting_lyrics") or STATE.get("waiting_strip")):
+        return False
+    song = STATE.get("song") or {}
+    if not song or song.get("instance") != STATE.get("_wait_instance"):
+        _clear_wait_locked()
+        return False
+    now = mono() if now is None else now
+    sid = song.get("id")
+    if STATE.get("waiting_lyrics") and (
+            now >= STATE.get("_lyrics_wait_deadline", 0)
+            or valid_lyrics_file(DATA / sid / "lyrics.json", allow_none=True)):
+        STATE["waiting_lyrics"] = False
+    if STATE.get("waiting_strip") and (
+            now >= STATE.get("_strip_wait_deadline", 0)
+            or sid not in _STRIPPING):
+        # Strip thread removes _STRIPPING only after swapping to karaoke
+        # (success) or setting the failure message, so releasing here
+        # never starts the original a beat before the swap.
+        STATE["waiting_strip"] = False
+    if STATE.get("waiting_lyrics") or STATE.get("waiting_strip"):
+        if "%" not in (STATE.get("message") or ""):
+            STATE["message"] = _wait_message_locked()
+        return False
+    was_strip_wait = bool(STATE.get("_strip_wait_deadline"))
+    release_message = STATE.get("_wait_release_message") or ""
+    _clear_wait_locked()
+    if STATE["status"] == "paused" and STATE.get("song"):
+        STATE["status"] = "playing"; STATE["playing"] = True
+        STATE["position_at"] = now
+        STATE["_pos_frozen"] = _tv_stale()
+        STATE["_song_started_mono"] = now
+        if (STATE.get("message") or "").startswith("Waiting"):
+            STATE["message"] = release_message
+        # Instrumental landed during the hold but no swap-load was sent
+        # for this instance (replay while a previous strip was running):
+        # TV buffered the original fallback, so reload karaoke explicitly.
+        if was_strip_wait and "start_pos" not in song \
+                and _instrumental_current(DATA / sid):
+            song = dict(song); song["karaoke"] = True
+            song["audio_url"] = "/audio/" + sid + "?mode=karaoke&v=%d" % song["instance"]
+            song["start_pos"] = round(STATE["position"], 2)
+            STATE["song"] = song
+            set_command("load", song)
+        else:
+            set_command("resume")
+        log("lyrics/strip ready (or timed out): starting", sid)
+        return True
+    return False
+
+def _waiter_thread(instance):
+    while True:
+        time.sleep(0.25)
+        with LOCK:
+            if STATE.get("_wait_instance") != instance or not (
+                    STATE.get("waiting_lyrics") or STATE.get("waiting_strip")):
+                return
+            if _update_wait_locked():
+                return
 
 # ---------------- transliteration (pure python Devanagari -> Roman) ----------------
 _VOWELS = {'अ':'a','आ':'aa','इ':'i','ई':'ee','उ':'u','ऊ':'oo','ऋ':'ri','ए':'e','ऐ':'ai','ओ':'o','औ':'au','ऑ':'o','ॐ':'om'}
@@ -496,7 +605,7 @@ def transliterate(text):
     return ''.join(text_ for (text_, _), d in zip(out, deleted) if not d)
 
 # ---------------- translation (pluggable, no key) ----------------
-def translate_lines(lines, target="en"):
+def translate_lines(lines, target="en", cancel_check=None):
     """Default: MyMemory free endpoint. Override with TRANSLATE_URL env
     (GET ?q=..&langpair=xx|en returning {responseData:{translatedText}}).
     Returns list same length; empty strings on failure. TODO: swap provider here."""
@@ -506,6 +615,8 @@ def translate_lines(lines, target="en"):
     out = []
     deadline = time.time() + 25  # never let translation stall a song
     for line in lines[:80]:  # cap free-tier usage
+        if cancel_check and cancel_check():
+            out.append(""); continue
         if time.time() > deadline:
             out.append(""); continue
         if not line.strip() or not re.search(r'[^\x00-\x7F]', line):
@@ -536,8 +647,13 @@ def parse_lrc(lrc):
         raw = raw.strip()
         # One line may carry several timestamps (repeated chorus):
         # [00:01.00][00:05.00]text -- old parser kept "[00:05.00]text" as text.
-        stamps = re.findall(r'\[(?:(\d+):)?(\d+):(\d+(?:[.,]\d+)?)\]', raw)
-        text = re.sub(r'<[^>]+>', '', re.sub(r'^(\[(?:\d+:)?\d+:\d+(?:[.,]\d+)?\]\s*)+', '', raw)).strip()
+        # Leading stamps only: a timestamp inside the lyric text itself
+        # ("meet at [12:30:45]") must not spawn a duplicate line hours away.
+        lead = re.match(r'^(\[(?:\d+:)?\d+:\d+(?:[.,]\d+)?\]\s*)+', raw)
+        if not lead:
+            continue
+        stamps = re.findall(r'\[(?:(\d+):)?(\d+):(\d+(?:[.,]\d+)?)\]', lead.group(0))
+        text = re.sub(r'<[^>]+>', '', raw[lead.end():]).strip()
         # [mm:ss.xx] vs [hh:mm:ss.xx]: first group present means hours.
         for h, m, sec in stamps:
             if len(h) > 6 or len(m) > 6 or len(sec) > 12:
@@ -546,7 +662,7 @@ def parse_lrc(lrc):
                              0, 86400, 0)
             if text:
                 lines.append({"time": t, "text": text[:500]})
-    return sorted(lines, key=lambda l: l["time"])
+    return sorted(lines, key=lambda l: l["time"])[:1000]
 
 def clean_title(title):
     """YouTube titles defeat LRCLIB exact match: 'Song (Official Video) |
@@ -580,15 +696,21 @@ def pick_lrclib(results, title="", artist="", duration=0):
         return (0 if overlap >= 0.5 else 1, 0 if r.get("syncedLyrics") else 1, diff)
     cands.sort(key=score)
     best = cands[0]
-    # A synced version minutes longer/shorter is worse than plain lyrics.
+    # A synced version minutes longer/shorter is worse than plain lyrics --
+    # but plain lyrics for a different song are worse still, so only fall
+    # back to a plain candidate that matches the title/artist as well.
     if duration and best.get("syncedLyrics") and _clamp_duration(best.get("duration")) \
             and abs(_clamp_duration(best.get("duration")) - duration) > 60:
-        plain = [r for r in cands if r.get("plainLyrics")]
+        def overlap(r):
+            got = _tokens(r.get("trackName")) | _tokens(r.get("artistName"))
+            return len(want & got) / max(1, len(want)) if want else 0
+        plain = [r for r in cands if r.get("plainLyrics")
+                 and (not want or overlap(r) >= 0.5)]
         if plain:
             return plain[0]
     return best
 
-def fetch_lrclib(title, artist="", duration=0):
+def fetch_lrclib(title, artist="", duration=0, cancel_check=None):
     headers = {"User-Agent": "LaDiscoteca/1.0 (personal karaoke)"}
     def get(url):
         req = urllib.request.Request(url, headers=headers)
@@ -612,6 +734,8 @@ def fetch_lrclib(title, artist="", duration=0):
             pairs = [(pre.strip(), artist)]
     exact_plain = None
     for t, a in pairs:
+        if cancel_check and cancel_check():
+            return exact_plain  # skipped: do not hold LYRICS_LOCK for minutes
         try:
             q = urllib.parse.urlencode({"track_name": t, "artist_name": a,
                                         **({"duration": int(duration)} if duration else {})})
@@ -625,6 +749,8 @@ def fetch_lrclib(title, artist="", duration=0):
         except Exception:
             pass
     for t, a in pairs:
+        if cancel_check and cancel_check():
+            return exact_plain
         try:
             q = urllib.parse.urlencode({"q": (a + " " + t).strip()})
             hit = pick_lrclib(get("https://lrclib.net/api/search?" + q), t, a, duration)
@@ -635,10 +761,10 @@ def fetch_lrclib(title, artist="", duration=0):
             pass
     return exact_plain
 
-def enrich_lyrics(lines):
+def enrich_lyrics(lines, cancel_check=None):
     texts = [l["text"] for l in lines]
     translit = [transliterate(t) for t in texts]
-    translated = translate_lines(texts)
+    translated = translate_lines(texts, cancel_check=cancel_check)
     for l, tr, tl in zip(lines, translit, translated):
         l["transliteration"] = tr[:500] if isinstance(tr, str) else ""
         l["translation"] = tl[:500] if isinstance(tl, str) else ""
@@ -710,7 +836,11 @@ def parse_vtt(path):
         cue = re.sub(r'\s+', ' ', cue).strip()
         if cue and (not lines or lines[-1]["text"] != cue):
             lines.append({"time": t, "text": cue[:500]})
-    return lines
+            if len(lines) >= 1000:
+                break
+    # TV binary-searches by time: cues must be sorted even if the file
+    # listed them out of order.
+    return sorted(lines, key=lambda l: l["time"])
 
 # ---------------- processing pipeline ----------------
 def yt_id(url):
@@ -931,7 +1061,7 @@ def run(cmd, timeout=1800, cancel_check=None, max_output=512 * 1024):
         # overwrite/auth questions) hung until the timeout and ate input.
         child_env = {k: v for k, v in os.environ.items()
                      if k not in ("LA_DISCOTECA_PIN",)
-                     and not re.search(r'(?i)(secret|token|password|passwd|api[_-]?key|credential|private[_-]?key)', k)}
+                     and not re.search(r'(?i)(secret|token|password|passwd|api[_-]?key|access[_-]?key|credential|private[_-]?key|cookie|bearer)', k)}
         proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 start_new_session=True, env=child_env)
@@ -941,17 +1071,27 @@ def run(cmd, timeout=1800, cancel_check=None, max_output=512 * 1024):
         _active_procs.add(proc)
     tails = {}
     def drain(stream, key):
-        buf, lock = bytearray(), threading.Lock()
-        tails[key] = (buf, lock)
+        # Deque of chunks, not a bytearray with front-deletes: trimming a
+        # 512KB-8MB bytearray on every 64KB chunk is O(n^2) memmove when a
+        # child spews (Demucs/yt-dlp progress for minutes).
+        from collections import deque
+        chunks, lock, total = deque(), threading.Lock(), [0]
+        tails[key] = (chunks, lock, total)
         try:
             while True:
                 chunk = stream.read1(65536)
                 if not chunk:
                     break
                 with lock:
-                    buf += chunk
-                    if len(buf) > max_output:
-                        del buf[:len(buf) - max_output]
+                    chunks.append(chunk); total[0] += len(chunk)
+                    while total[0] > max_output:
+                        excess = total[0] - max_output
+                        if len(chunks[0]) <= excess:
+                            total[0] -= len(chunks.popleft())
+                        else:
+                            # Keep exactly the last max_output bytes.
+                            chunks[0] = chunks[0][excess:]
+                            total[0] = max_output
         except Exception:
             pass
         finally:
@@ -1015,9 +1155,10 @@ def run(cmd, timeout=1800, cancel_check=None, max_output=512 * 1024):
     for t in readers:
         t.join(timeout=2)
     def tail(key):
-        buf, lock = tails.get(key, (bytearray(), threading.Lock()))
+        chunks, lock, total = tails.get(key, ((), threading.Lock(), [0]))
         with lock:
-            return bytes(buf).decode("utf-8", "replace")
+            data = b"".join(chunks)
+        return data[-max_output:].decode("utf-8", "replace")
     r.stdout, r.stderr = tail("out"), tail("err")
     if cancelled or timed_out:
         r.stderr += ("\ncancelled" if cancelled
@@ -1133,6 +1274,7 @@ def _keep_ids(extra=()):
         if STATE.get("_processing_key"):
             keep.add(STATE["_processing_key"])
         keep |= set(_lyrics_inflight)  # never evict a folder Whisper is reading
+        keep |= {k for k in _PREFETCHING if safe_sid(k)}  # prefetch in flight
     for _lf in _locals:  # hashing up to 200MB must not hold LOCK
         _p = DATA / "inbox" / Path(_lf).name
         if _p.is_file(): keep.add(local_sid(_p))
@@ -1186,9 +1328,18 @@ def _cleanup_cache(keep_ids=(), startup=False):
         # Only song-cache folders are evictable: anything else someone put
         # in DATA must never be rmtree'd by a size cap. A symlinked folder
         # is not ours either (rmtree would refuse it and fail every cleanup).
-        folders = [d for d in DATA.iterdir()
+        entries = list(DATA.iterdir())
+        folders = [d for d in entries
                    if d.is_dir() and not d.is_symlink() and safe_sid(d.name)]
+        # Never stale-sweep an in-use folder: a >1h Demucs run (raised
+        # timeout) or a stuck atomic write must not have its stems/tmp
+        # deleted under it. Startup keep-set is empty, so crash leftovers
+        # still go then. mdx_*.raw (63MB/3min each) leaked forever before:
+        # they matched no stale pattern and delete-after-done skipped them.
+        keep_now = set() if startup else _keep_ids(keep_ids)
         for d in folders:
+            if d.name in keep_now:
+                continue
             try:
                 for child in list(d.iterdir()):
                     try:
@@ -1200,16 +1351,17 @@ def _cleanup_cache(keep_ids=(), startup=False):
                             log("cache cleanup removed stale stems", d.name)
                         elif (child.is_file() or child.is_symlink()) and (
                                 child.name.endswith((".tmp", ".part", ".ytdl"))
-                                or ".part-" in child.name):
+                                or ".part-" in child.name
+                                or child.name in ("mdx_in.raw", "mdx_out.raw")):
                             child.unlink(missing_ok=True)
                     except Exception:
                         pass
             except Exception:
                 pass
-        for f in DATA.iterdir():
+        for f in entries:
             if f.name.startswith(".evict-") and f.is_dir() and stale(f):
                 shutil.rmtree(f, ignore_errors=True)
-        for f in DATA.iterdir():  # settings/library atomic-write leftovers
+        for f in entries:  # settings/library atomic-write leftovers
             try:
                 if f.is_file() and f.name.endswith(".tmp") and stale(f):
                     f.unlink(missing_ok=True)
@@ -1418,7 +1570,8 @@ def _build_lyrics(folder, sid, title, artist, duration, original, local):
             lyrics_file = folder / "lyrics.json"
             if lyrics_file.exists() and valid_lyrics_file(lyrics_file, allow_none=True): return
             lines, source = [], "none"
-            rec = None if local else fetch_lrclib(title, artist, duration)
+            rec = None if local else fetch_lrclib(
+                title, artist, duration, cancel_check=lambda: not _relevant())
             if rec and rec.get("syncedLyrics"):
                 lines, source = parse_lrc(rec["syncedLyrics"]), "lrclib-synced"
             elif rec and rec.get("plainLyrics"):
@@ -1455,7 +1608,7 @@ def _build_lyrics(folder, sid, title, artist, duration, original, local):
                         source = "none"
             lines = lines[:600]  # a real song is nowhere near this; a hostile
             # LRCLIB/VTT payload with 100k lines would freeze the TV renderer
-            try: lines = enrich_lyrics(lines)
+            try: lines = enrich_lyrics(lines, cancel_check=lambda: not _relevant())
             except Exception: pass
             if not lines and not _relevant():
                 transient = True  # skipped: do not poison replay with none
@@ -1504,8 +1657,13 @@ def local_sid(src):
 def _demucs_stamp(original):
     try:
         st = original.stat()
+        # Include MDX strip stamp: changing model/step/compensate must
+        # allow a retry, and the marker now also gates the MDX path (a
+        # full-pipeline failure must not be retried on every replay,
+        # especially now playback holds waiting for the strip).
         return {"size": st.st_size, "mtime_ns": st.st_mtime_ns,
-                "model": os.environ.get("DEMUCS_MODEL") or "htdemucs"}
+                "model": os.environ.get("DEMUCS_MODEL") or "htdemucs",
+                "strip": _strip_stamp()}
     except Exception:
         return {}
 
@@ -1596,10 +1754,8 @@ def _instrumental_current(folder):
     f = _instrumental_file(folder)
     if f is None:
         return None
-    try:
-        rec = json.loads((folder / "instrumental.stamp.json").read_text())
-    except Exception:
-        return None
+    # Capped read: a corrupt multi-GB stamp must not OOM every replay.
+    rec = _read_json(folder / "instrumental.stamp.json", {})
     return f if rec == _strip_stamp() else None
 
 def _mdx_available():
@@ -1626,9 +1782,22 @@ def strip_vocals_mdx(folder, original, duration, cancel_check=None, progress=Non
                 try: progress(min(95, int((mono()-started)/expected*100)))
                 except Exception: pass
     threading.Thread(target=_tick, daemon=True).start()
+    # Engine choice by RAM, measured on the Chromebook with a 30s clip:
+    # Rust 22.9s / 1219MB peak RSS; Python ONNX (arena+pattern off, see
+    # mdx_strip.py) 32.0s / 1098MB. Below DEMUCS_MIN_FREE_MB the lower-RSS
+    # Python path is the reliable one and needs no Rust rebuild to deploy;
+    # above it Rust is faster. DISCOTECA_STRIP_ENGINE=rust|python forces.
+    engine = (os.environ.get("DISCOTECA_STRIP_ENGINE") or "auto").lower()
+    rust_ok = Path(rust).is_file() and os.access(rust, os.X_OK)
+    python_ok = _module("onnxruntime") and _module("numpy")
+    use_rust = rust_ok and (engine == "rust" or not python_ok
+                            or (engine != "python"
+                                and free_ram_mb() >= DEMUCS_MIN_FREE_MB))
+    if rust_ok and python_ok and not use_rust:
+        log("low RAM (%dMB): using Python MDX (lower RSS)" % free_ram_mb())
     r = None
     try:
-        if Path(rust).is_file() and os.access(rust, os.X_OK):
+        if use_rust:
             raw_in, raw_out = folder/"mdx_in.raw", folder/"mdx_out.raw"
             try:
                 r = run(["ffmpeg","-y","-v","error","-i",str(original),"-f","f32le",
@@ -1669,9 +1838,27 @@ def strip_vocals_mdx(folder, original, duration, cancel_check=None, progress=Non
 
 def strip_vocals(folder, original, duration, cancel_check=None, progress=None):
     """MDX (fast) -> Demucs (fallback) instrumental.mp3."""
+    # Raw in+out are ~0.7MB/s of song plus the mp3: stripping onto a
+    # nearly-full disk failed mid-write and marked the song failed.
+    try:
+        free_mb = shutil.disk_usage(DATA).free // (1024 * 1024)
+    except Exception:
+        free_mb = None
+    if free_mb is not None and free_mb < (duration or 180) * 0.75 + 100:
+        log("strip skipped: only %dMB disk free" % free_mb)
+        return False
     if strip_vocals_mdx(folder, original, duration, cancel_check, progress):
         return True
     if cancel_check and cancel_check():
+        return False
+    if free_ram_mb() < DEMUCS_MIN_FREE_MB:
+        # The 1200MB guard belongs to Demucs/PyTorch only. It used to gate
+        # the whole karaoke path, so at ~1000MB available (Chromebook with
+        # Chrome open) MDX was never even attempted and the song played
+        # unstripped. MDX is attempted down to MDX_MIN_FREE_MB; if it
+        # fails at low RAM, do not pile Demucs on top, and do not mark
+        # the song failed -- low RAM is transient, retry next play.
+        log("demucs skipped: low RAM (%dMB available)" % free_ram_mb())
         return False
     outdir = folder / "demucs"
     shutil.rmtree(outdir, ignore_errors=True)
@@ -1719,7 +1906,7 @@ def strip_vocals(folder, original, duration, cancel_check=None, progress=None):
         if ok:
             _write_strip_stamp(folder)
             (folder / "instrumental.failed.json").unlink(missing_ok=True)
-    if not ok and r.returncode != -2:
+    if not ok and r.returncode != -2 and not (cancel_check and cancel_check()):
         _demucs_mark_failed(folder, original)
         log("demucs failed:", (r.stderr or "")[-300:])
     shutil.rmtree(outdir, ignore_errors=True)
@@ -1744,13 +1931,15 @@ def _strip_and_swap(folder, sid, original, duration, instance):
                             return False
                         if sid == STATE.get("_processing_key"):
                             return False
-                        return STATE["status"] == "processing" or True
+                        return True  # not current/processing: nobody needs it
                 def progress(pct):
                     with LOCK:
                         song = STATE.get("song") or {}
                         if song.get("id") == sid and song.get("instance") == instance \
                                 and STATE["status"] in ("playing", "paused"):
-                            STATE["message"] = "Stripping vocals… %d%%" % pct
+                            STATE["message"] = ("Stripping vocals… %d%% (waiting to start)" % pct
+                                                if STATE.get("waiting_strip")
+                                                else "Stripping vocals… %d%%" % pct)
                 ok = strip_vocals(folder, original, duration,
                                   cancel_check=cancelled, progress=progress)
             if not ok:
@@ -1779,15 +1968,26 @@ def _strip_and_swap(folder, sid, original, duration, instance):
         finally:
             requeue = None
             with LOCK:
-                if _STRIPPING.get(sid) == instance:
-                    del _STRIPPING[sid]
                 song = STATE.get("song") or {}
                 if song.get("id") == sid and song.get("instance") not in (None, instance) \
                         and STATE["status"] in ("playing", "paused") \
                         and not _instrumental_current(folder):
                     requeue = song.get("instance")
-            if requeue is not None:
-                queue_strip(folder, sid, original, duration, requeue)
+                if _STRIPPING.get(sid) == instance:
+                    # Reserve for the requeue in the same critical section:
+                    # a gap with sid absent from _STRIPPING would let the
+                    # wait-hold release before the new instance's strip.
+                    if requeue is not None:
+                        _STRIPPING[sid] = requeue
+                    else:
+                        del _STRIPPING[sid]
+                else:
+                    requeue = None  # someone else owns the strip slot now
+            if requeue is not None and not _start_thread(
+                    _strip_and_swap, args=(folder, sid, original, duration, requeue)):
+                with LOCK:
+                    if _STRIPPING.get(sid) == requeue:
+                        _STRIPPING.pop(sid, None)
 
 def queue_strip(folder, sid, original, duration, instance):
     with LOCK:
@@ -1808,15 +2008,21 @@ def maybe_prefetch():
         if not key or key in _PREFETCHING:
             return
         _PREFETCHING.add(key)
-        seq = STATE["job_seq"]
-    job["_prefetch"] = True; job["_seq"] = seq
+        seq = STATE["job_seq"]; gen = _prefetch_gen[0]
+    job["_prefetch"] = True; job["_seq"] = seq; job["_prefetch_gen"] = gen
     def _run():
         try:
             # JOB_LOCK serialises with real jobs; a real Play bumps job_seq,
-            # which makes this prefetch stale and cancels its subprocesses.
+            # which makes this prefetch stale and cancels its subprocesses --
+            # unless the advance is TO this song (processing key matches):
+            # cancelling then threw away a nearly-done strip and the real
+            # job re-stripped from scratch while the user waited.
             while not JOB_LOCK.acquire(timeout=0.5):
                 with LOCK:
-                    if STATE["job_seq"] != seq:
+                    if gen != _prefetch_gen[0]:
+                        return
+                    if STATE["job_seq"] != seq and \
+                            STATE.get("_processing_key") != key:
                         return
             try:
                 _process_song(job)
@@ -1851,7 +2057,14 @@ def _process_song(job):
     def stale():
         if _shutting_down.is_set():
             return True
-        with LOCK: return seq is not None and seq != STATE["job_seq"]
+        with LOCK:
+            if prefetch and job.get("_prefetch_gen") != _prefetch_gen[0]:
+                return True  # prefetched song was removed from the queue
+            if seq is None or seq == STATE["job_seq"]:
+                return False
+            # Advance/play of this same song: keep preparing it instead of
+            # cancelling a nearly-done download/strip and starting over.
+            return not (prefetch and STATE.get("_processing_key") == job_key(job))
     try:
         with LOCK:
             if stale():
@@ -2032,11 +2245,22 @@ def _process_song(job):
                 _discard_audio(instrumental); instrumental = None
             if instrumental is not None:
                 audio_file = instrumental
-            elif not duration or free_ram_mb() < 1200 \
-                    or ((not _mdx_available() or duration > 900) and (duration > DEMUCS_MAX_S
-                        or not STATE["deps"]["demucs"]
-                        or _demucs_recently_failed(folder, original))):
-                karaoke_note = "Vocals NOT stripped. Playing original."
+            elif not duration or _demucs_recently_failed(folder, original) \
+                    or ((_mdx_available() and duration <= 900)
+                        and free_ram_mb() < MDX_MIN_FREE_MB) \
+                    or ((not _mdx_available() or duration > 900)
+                        and (duration > DEMUCS_MAX_S
+                             or not STATE["deps"]["demucs"]
+                             or free_ram_mb() < DEMUCS_MIN_FREE_MB)):
+                # RAM guard is per-engine: the old blanket 1200MB gate
+                # skipped MDX entirely at ~1000MB available on the
+                # Chromebook (Chrome open), so songs played unstripped
+                # with no strip ever attempted. MDX attempts down to
+                # MDX_MIN_FREE_MB; Demucs still needs DEMUCS_MIN_FREE_MB
+                # (enforced again in strip_vocals before the fallback).
+                karaoke_note = ("Vocals NOT stripped (low memory). Playing original."
+                                if free_ram_mb() < DEMUCS_MIN_FREE_MB
+                                else "Vocals NOT stripped. Playing original.")
                 karaoke = False
             elif prefetch:
                 # Nobody waiting: strip now so queue advance is instant.
@@ -2059,11 +2283,23 @@ def _process_song(job):
         lyrics_file = folder / "lyrics.json"
         if lyrics_file.exists() and not valid_lyrics_file(lyrics_file, allow_none=True):
             lyrics_file.unlink(missing_ok=True)
+        lyrics_started = False
         if not lyrics_file.exists():
             # Lyrics are optional: failing to spawn their thread must not
             # fail the song itself.
-            _start_thread(build_lyrics,
-                          args=(folder, sid, title, artist, duration, original, local))
+            lyrics_started = _start_thread(
+                build_lyrics,
+                args=(folder, sid, title, artist, duration, original, local))
+        # Hold playback until lyrics are ready (fresh "none" record counts
+        # as ready) and, for karaoke, until stripping finishes. Prefetch
+        # prepares both during the previous song, so this usually only
+        # bites on a cold play -- which is exactly when the song used to
+        # progress unstripped/without lyrics. Timeouts + Resume override
+        # mean it can never stick.
+        with LOCK:
+            lyrics_inflight = sid in _lyrics_inflight
+        wait_lyrics = not valid_lyrics_file(lyrics_file, allow_none=True) \
+            and (lyrics_started or lyrics_inflight)
 
         if stale(): return
         try: os.utime(folder, None)  # LRU: replayed songs survive cleanup
@@ -2093,17 +2329,45 @@ def _process_song(job):
                     "audio_url": "/audio/" + sid + ("?mode=karaoke" if karaoke else "?mode=original")
                                  + "&v=%d" % instance,
                     "lyrics_url": "/lyrics/" + sid}
-            STATE["song"] = song; STATE["status"] = "playing"; STATE["playing"] = True
+            STATE["song"] = song
             STATE["position"] = 0.0; STATE["position_at"] = mono()
             STATE["_song_started_mono"] = mono()
             STATE["_pos_frozen"] = _tv_stale()
             STATE["_processing_key"] = None
-            STATE["message"] = karaoke_note
             STATE["failures"] = 0
+            _clear_wait_locked()
+            if wait_lyrics or pending_strip:
+                now = mono()
+                STATE["waiting_lyrics"] = bool(wait_lyrics)
+                STATE["waiting_strip"] = bool(pending_strip)
+                STATE["_wait_instance"] = instance
+                STATE["_lyrics_wait_deadline"] = now + LYRICS_WAIT_S if wait_lyrics else 0.0
+                STATE["_strip_wait_deadline"] = (
+                    now + min(STRIP_WAIT_MAX_S, max(90.0, duration * 1.6 + 30))
+                    if pending_strip else 0.0)
+                STATE["_wait_release_message"] = "" if pending_strip else karaoke_note
+                STATE["status"] = "paused"; STATE["playing"] = False
+                STATE["message"] = _wait_message_locked()
+            else:
+                STATE["status"] = "playing"; STATE["playing"] = True
+                STATE["message"] = karaoke_note
             set_command("load", song)
             record_history(song)  # RLock: safe under LOCK; local files skipped
-        if pending_strip:
-            queue_strip(folder, sid, original, duration, instance)
+            if pending_strip:
+                # Reserve _STRIPPING synchronously under LOCK: the waiter
+                # treats "sid not in _STRIPPING" as strip finished, so a
+                # gap here would release the hold before stripping starts.
+                queue_strip(folder, sid, original, duration, instance)
+            if STATE.get("waiting_lyrics") or STATE.get("waiting_strip"):
+                if not _start_thread(_waiter_thread, args=(instance,)):
+                    # No waiter: play now rather than hold (watchdog is a
+                    # backstop, but a song must never sit paused on a
+                    # thread-spawn failure).
+                    log("waiter thread failed: playing without hold", sid)
+                    _clear_wait_locked()
+                    STATE["status"] = "playing"; STATE["playing"] = True
+                    STATE["message"] = karaoke_note
+                    set_command("resume")
         maybe_prefetch()
     except Exception as e:
         if stale(): return
@@ -2118,6 +2382,7 @@ def _process_song(job):
                 return
             STATE["status"] = "error"; STATE["playing"] = False; STATE["message"] = str(e)[:500]
             STATE["_processing_key"] = None
+            _clear_wait_locked()
             STATE["failures"] = STATE.get("failures", 0) + 1
             skip = bool(STATE["queue"]) and STATE["failures"] <= 3
             err_seq = STATE["job_seq"]
@@ -2152,17 +2417,39 @@ def delete_song_cache(sid, delay=5):
     if not sid or not safe_sid(sid):
         return
     def _del():
+        # Queued/prefetching local songs: resolve their sids outside LOCK
+        # (hashing up to 200MB must not block handlers). The old check
+        # treated ANY queued local file as keeping EVERY local song, so
+        # finished local songs were never deleted while one was queued.
+        with LOCK:
+            local_names = [Path(str(q["local_file"])).name
+                           for q in STATE["queue"] if q.get("local_file")]
+            prefetch_names = [k for k in _PREFETCHING
+                              if isinstance(k, str) and k.lower().endswith(_AUDIO_EXTS)]
+        def _sids(names):
+            out = set()
+            for name in names:
+                p = DATA / "inbox" / name
+                if p.is_file():
+                    out.add(local_sid(p))
+            return out
+        queued_local_sids = _sids(local_names) if sid.startswith("local-") else set()
+        prefetch_local_sids = _sids(prefetch_names) if sid.startswith("local-") else set()
         with LOCK:
             if sid == (STATE.get("song") or {}).get("id") \
                     and STATE["status"] in ("playing", "paused"): return
             if STATE["status"] == "processing" and sid != STATE.get("_processing_key"):
                 _start_thread(_del, delay=10); return
             if sid == STATE.get("_processing_key"): return
-            if sid in _STRIPPING or sid in _lyrics_inflight:
+            if sid in _STRIPPING or sid in _lyrics_inflight \
+                    or sid in _PREFETCHING or sid in prefetch_local_sids:
                 _start_thread(_del, delay=20); return
-            if any(sid == yt_id(q.get("url") or "") or
-                   (q.get("local_file") and sid.startswith("local-"))
-                   for q in STATE["queue"]): return
+            if sid.startswith("local-") and [Path(str(q["local_file"])).name
+                    for q in STATE["queue"] if q.get("local_file")] != local_names:
+                _start_thread(_del, delay=5); return  # queue changed: re-resolve
+            if sid in queued_local_sids or any(
+                    sid == yt_id(q.get("url") or "") for q in STATE["queue"]):
+                return
             try: favs = {e["id"] for e in library_public()["favourites"]}
             except Exception: favs = set()
             if sid in favs: return
@@ -2172,7 +2459,9 @@ def delete_song_cache(sid, delay=5):
             folder = DATA / sid
             # Remove the big audio files; keep lyrics/meta (KBs) so a
             # replay gets lyrics instantly instead of re-searching.
-            for f in list(folder.glob("original.*")) + list(folder.glob("instrumental*")):
+            for f in list(folder.glob("original.*")) \
+                    + list(folder.glob("instrumental*")) \
+                    + [folder / "mdx_in.raw", folder / "mdx_out.raw"]:
                 if f.name in ("lyrics.json", "meta.json", "instrumental.failed.json") \
                         or f.name.endswith(".vtt"):
                     continue
@@ -2189,6 +2478,7 @@ def delete_song_cache(sid, delay=5):
 def start_job(job):
     with LOCK:
         old_id = (STATE.get("song") or {}).get("id")
+        _clear_wait_locked()  # new Play overrides any hold on the old song
         job = _reserve_job(job)
     if old_id and old_id != job.get("_key"):
         delete_song_cache(old_id)
@@ -2205,8 +2495,8 @@ def start_job(job):
 def advance_queue(expected_id=None, expected_instance=None, reset_failures=False,
                   expected_error_seq=None):
     nxt = None
-    old_id = (STATE.get("song") or {}).get("id")
     with LOCK:
+        old_id = (STATE.get("song") or {}).get("id")  # inside LOCK: no stale read
         if expected_error_seq is not None and \
                 (STATE["status"] != "error" or STATE["job_seq"] != expected_error_seq):
             return
@@ -2225,6 +2515,9 @@ def advance_queue(expected_id=None, expected_instance=None, reset_failures=False
             if dur > 30 and age < 25 and now_pos() < min(dur - 10, dur * 0.5):
                 log("ignoring stale /ended for", expected_id)
                 return
+        if expected_id and (STATE.get("waiting_lyrics")
+                            or STATE.get("waiting_strip")):
+            return  # held paused at the start: /ended cannot be real yet
         if expected_id and STATE["status"] not in ("playing", "paused"):
             return  # stale /ended while processing/idle/error: not ours to advance
         if STATE["status"] == "processing":
@@ -2233,6 +2526,7 @@ def advance_queue(expected_id=None, expected_instance=None, reset_failures=False
             STATE["_processing_key"] = None
         if reset_failures:
             STATE["failures"] = 0
+        _clear_wait_locked()  # Next/ended/idle overrides any hold
         nxt = STATE["queue"].pop(0) if STATE["queue"] else None
         if nxt:
             STATE["status"] = "processing"
@@ -2268,9 +2562,16 @@ def _watchdog_tick(tracker, now=None):
     now = mono() if now is None else now
     action = None
     with LOCK:
+        # Backstop for the pause-until-ready hold: even if the waiter
+        # thread died, an expired/ready hold releases here.
+        if STATE.get("waiting_lyrics") or STATE.get("waiting_strip"):
+            _update_wait_locked(now=now)
         song = STATE.get("song")
         if STATE["status"] != "playing" or not STATE["playing"] or not song:
             tracker["frozen_key"] = None
+            # A long user pause must not count as "TV stuck": without
+            # this, resuming after >180s paused advanced the song at once.
+            tracker["tv_key"] = None
             return False
         instance = song.get("instance")
         if tracker.get("acted_instance") == instance and now < tracker.get("retry_at", 0):
@@ -2282,7 +2583,9 @@ def _watchdog_tick(tracker, now=None):
         tv = STATE.get("tv") or {}
         tv_pos = _clamp_float(tv.get("position"), 0, 86400, 0)
         tv_fresh = bool(STATE.get("_tv_seen_mono")) and \
-            mono() - STATE["_tv_seen_mono"] <= TV_STALE_S
+            now - STATE["_tv_seen_mono"] <= TV_STALE_S
+        if not tv_fresh:
+            tracker["tv_key"] = None  # TV gone/returned is not "stuck"
         if dur and pos > dur + WATCHDOG_END_GRACE_S and not (
                 tv_fresh and tv_pos < dur - 2):
             # Clock says over, but TV freshly reports well before the end
@@ -2975,6 +3278,8 @@ class Handler(BaseHTTPRequestHandler):
                     added = len(jobs)
                     if added and STATE["status"] in ("idle", "error"):
                         advance_queue(reset_failures=True)
+                    elif added:
+                        maybe_prefetch()  # prepare head while current plays
                 state = public_state()
             state.update({"added": added, "skipped": skipped,
                           "playlist_title": pl_title,
@@ -3023,34 +3328,66 @@ class Handler(BaseHTTPRequestHandler):
                     else:
                         _qid[0] += 1; job["qid"] = "q%d-%d" % (int(time.time()), _qid[0])
                         STATE["queue"].append(job)
-                    STATE["message"] = ""
+                    if not (STATE.get("waiting_lyrics")
+                            or STATE.get("waiting_strip")):
+                        STATE["message"] = ""
                     # Error state keeps the old song in STATE; queueing then must
                     # still start, not sit waiting for a Next that may never come.
                     if STATE["status"] in ("idle", "error"):
                         advance_queue(reset_failures=True)
                     else:
                         maybe_prefetch()
-            elif path == "/queue-remove":
-                qid = body.get("qid")
-                if isinstance(qid, str) and qid:
-                    STATE["queue"] = [q for q in STATE["queue"] if q.get("qid") != qid]
-                else:  # old clients only; index must be a real int, not true/1.9
-                    idx = body.get("index")
-                    if isinstance(idx, int) and not isinstance(idx, bool) \
-                            and 0 <= idx < len(STATE["queue"]):
-                        STATE["queue"].pop(idx)
-            elif path == "/queue-clear":
-                STATE["queue"] = []
+            elif path in ("/queue-remove", "/queue-clear"):
+                removed = []
+                if path == "/queue-clear":
+                    removed, STATE["queue"] = STATE["queue"], []
+                else:
+                    qid = body.get("qid")
+                    if isinstance(qid, str) and qid:
+                        removed = [q for q in STATE["queue"] if q.get("qid") == qid]
+                        STATE["queue"] = [q for q in STATE["queue"]
+                                          if q.get("qid") != qid]
+                    else:  # old clients; index must be a real int, not true/1.9
+                        idx = body.get("index")
+                        if isinstance(idx, int) and not isinstance(idx, bool) \
+                                and 0 <= idx < len(STATE["queue"]):
+                            removed = [STATE["queue"].pop(idx)]
+                if removed:
+                    # Removing the prefetched head must cancel its download/
+                    # strip, not let it hold JOB_LOCK ahead of the new head.
+                    if any(job_key(q) in _PREFETCHING for q in removed):
+                        _prefetch_gen[0] += 1
+                    for q in removed:
+                        vid = yt_id(q.get("url") or "")
+                        if vid:
+                            delete_song_cache(vid)
+                    maybe_prefetch()
             elif path == "/pause":
+                if STATE["song"] and (STATE.get("waiting_lyrics")
+                                      or STATE.get("waiting_strip")):
+                    # User pause overrides the hold: stay paused, do not
+                    # auto-start when lyrics/strip land.
+                    _clear_wait_locked()
+                    STATE["playing"] = False; STATE["status"] = "paused"
+                    STATE["message"] = ""; set_command("pause")
                 # No-op pause must not overwrite a load/seek in the command slot.
-                if STATE["song"] and STATE["status"] == "playing":
+                elif STATE["song"] and STATE["status"] == "playing":
                     STATE["position"] = now_pos(); STATE["position_at"] = mono()
                     STATE["_pos_frozen"] = False
                     STATE["playing"] = False; STATE["status"] = "paused"; set_command("pause")
             elif path == "/resume":
                 if STATE["song"] and STATE["status"] == "paused":
+                    # User resume overrides the hold: play now, strip/lyrics
+                    # continue in background and swap/arrive when ready.
+                    if STATE.get("waiting_lyrics") or STATE.get("waiting_strip"):
+                        release_message = STATE.get("_wait_release_message") or ""
+                        _clear_wait_locked()
+                        if (STATE.get("message") or "").startswith(
+                                ("Waiting", "Stripping vocals")):
+                            STATE["message"] = release_message
                     STATE["position_at"] = mono(); STATE["playing"] = True
                     STATE["_pos_frozen"] = _tv_stale()
+                    STATE["_song_started_mono"] = mono()
                     STATE["status"] = "playing"; set_command("resume")
             elif path == "/seek":
                 _pos = body.get("position")
