@@ -226,7 +226,7 @@ function normalizeServer(v){
   v=v.replace(/[?#].*$/,'');
   v=v.replace(/\/(health|state|controller\.html|index\.html)\/?$/i,'').replace(/\/+$/,'');
   if(v&&v.indexOf('http://')!==0&&v.indexOf('https://')!==0){
-    v=(/\.ts\.net(:[0-9]+)?$/.test(v)?'https://':'http://')+v;
+    v=(/\.ts\.net(:[0-9]+)?$/i.test(v)?'https://':'http://')+v;
   }
   return v;
 }
@@ -554,7 +554,10 @@ function saveServer(){
     pinRequired=false;queueRemoveSupported=true;lastQueueSig='';lastLibrarySig='';
     lastSongSig='__';desiredPlaying=null;pendingControl=null;
     el('libraryCard').style.display='';
-    document.body.classList.remove('connected');
+    el('resultsCard').style.display='none';el('results').innerHTML='';
+    el('song').textContent='—';el('artist').textContent='';el('status').textContent='';
+    el('queue').innerHTML='';searchToken++;
+    document.body.classList.remove('connected');document.body.classList.remove('showSetup');
   }
   lsSet('ladiscoteca_server',SERVER);
   if(changed)loadPin();
@@ -736,7 +739,13 @@ function control(path,body,retried){
   if(controlBusy){
     /* Latest intent wins instead of dropping the tap (pause-then-resume,
        seek while a pause is in flight). */
-    if(pendingControl)pendingControl.resolve(null);
+    if(pendingControl){
+      /* Never silently discard a queued pause/resume: reconcile the
+         optimistic icon with the server instead of stranding it. */
+      if((pendingControl.path==='/pause'||pendingControl.path==='/resume')&&
+         path!=='/pause'&&path!=='/resume')desiredPlaying=null;
+      pendingControl.resolve(null);
+    }
     return new Promise(function(res){
       pendingControl={path:path,body:body,resolve:res};
     });

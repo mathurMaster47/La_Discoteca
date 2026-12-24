@@ -309,7 +309,7 @@ body.hidden .disc,body.hidden .shine,body.hidden .jogRing,body.hidden #eq span,b
 <script>
 var SERVER='',PIN='',healthOk=null,pinRequired=false,pinValidated=false,pinBlocked=false;
 var healthBusy=false,pollBusy=false,reportBusy=false,storageOk=true,lastConnSig='';
-var pinPromptShown=false,settingsAutoOpened=false,pollFails=0,autoplayBlocked=false,audioErrorFor='';
+var pinPromptShown=false,settingsAutoOpened=false,pollFails=0,autoplayBlocked=false,audioErrorFor='',okRetryCount=0;
 function el(id){return document.getElementById(id)}
 function esc(s){return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;')}
 function lsGet(k){try{return localStorage.getItem(k)}catch(e){storageOk=false;return null}}
@@ -317,9 +317,11 @@ function lsSet(k,v){try{localStorage.setItem(k,v);return true}catch(e){storageOk
 function lsDel(k){try{localStorage.removeItem(k)}catch(e){storageOk=false}}
 function normalizeServer(v){
   v=String(v||'').replace(/^\s+|\s+$/g,'').replace(/^["']+|["']+$/g,'').replace(/\s+/g,'');
-  v=v.replace(/\/(health|state|controller\.html|index\.html)\/?$/,'').replace(/\/+$/,'');
+  v=v.replace(/^(https?):\/\//i,function(m,sc){return sc.toLowerCase()+'://';});
+  v=v.replace(/[?#].*$/,'');
+  v=v.replace(/\/(health|state|controller\.html|index\.html|tv\.html|tv)\/?$/i,'').replace(/\/+$/,'');
   if(v&&v.indexOf('http://')!==0&&v.indexOf('https://')!==0){
-    v=(/\.ts\.net(:[0-9]+)?$/.test(v)?'https://':'http://')+v;
+    v=(/\.ts\.net(:[0-9]+)?$/i.test(v)?'https://':'http://')+v;
   }
   return v;
 }
@@ -416,7 +418,7 @@ function timeoutError(ms){
 }
 function httpError(status,data){
   var serverMsg=(data&&(data.error||data.message))?String(data.error||data.message):'';
-  if(status===401)return {kind:'pin',status:status,serverError:serverMsg,
+  if(status===401||status===429)return {kind:'pin',status:status,serverError:serverMsg,
     title:serverMsg==='wrong pin'?'Wrong PIN':'PIN needed',
     fix:serverMsg==='wrong pin'
       ?'The server rejected the PIN saved on this TV.\nPress OK and enter the correct PIN.'
@@ -484,8 +486,8 @@ function apiFetch(path,opts,timeoutMs){
       var looksHtml=ctype.indexOf('text/html')>=0||trimmed.charAt(0)==='<';
       var data=null;
       try{data=JSON.parse(text);}catch(e){data=null;}
-      if(r.status===401){
-        var pinErr=httpError(401,data);
+      if(r.status===401||r.status===429){
+        var pinErr=httpError(r.status,data);
         if(SERVER===reqServer&&PIN===reqPin)handlePin401(pinErr);
         throw pinErr;
       }
@@ -580,7 +582,7 @@ function saveSettings(){
   storePin();
   if(serverChanged||pinChanged){
     /* Force the current song to reload so its audio URL carries the new PIN. */
-    currentKey=null;endedKey=null;currentInstance=null;lastSeq=-1;seqInitialized=false;sawDisconnect=false;lyricsToken++;audioErrorFor='';wantPlay=false;audio.pause();audio.removeAttribute('src');audio.load();lines=[];renderLyrics();el('song').textContent='';
+    currentKey=null;currentId=null;endedKey=null;currentInstance=null;lastSeq=-1;seqInitialized=false;sawDisconnect=false;lyricsToken++;audioErrorFor='';wantPlay=false;audio.pause();audio.removeAttribute('src');audio.load();lines=[];renderLyrics();el('song').textContent='';lastNextUp='__';el('nextUp').style.display='none';serverStatus='';serverMessage='';localStatus=null;renderStatus();
   }
   closeSettings();
   checkHealth();poll();
@@ -637,8 +639,9 @@ function checkHealth(){
     if(pinRequired&&PIN&&!pinValidated&&!pinBlocked){
       setConn('','● Connected — checking PIN…');
     }else if(missing.length){
-      setConn('ok','● Connected — '+SERVER,
-        'Connected, but the server is missing: '+missing.join(', ')+'.\nSongs may fail until that is installed on the Chromebook.','warn');
+      setConn('ok','● Connected — '+SERVER);
+      if(window._missingSig!==missing.join(',')){window._missingSig=missing.join(',');
+        setLocalStatus('Server is missing: '+missing.join(', ')+' — songs may fail.','err',10000);}
     }else{
       setConn('ok','● Connected — '+SERVER);
     }
@@ -690,8 +693,11 @@ function renderStatus(){
   localStatus=null;
   setStatus('');
 }
+var localStatusTimer=null;
 function setLocalStatus(text,cls,ms){
   localStatus={text:text,cls:cls||'info',until:Date.now()+(ms||8000)};
+  if(localStatusTimer)clearTimeout(localStatusTimer);
+  localStatusTimer=setTimeout(renderStatus,(ms||8000)+50);
   renderStatus();
 }
 (function(){var h='';for(var i=0;i<9;i++){h+='<span style="-webkit-animation-delay:-'+(i*0.07)+'s;animation-delay:-'+(i*0.07)+'s"></span>';}el('eq').innerHTML=h;})();
@@ -829,7 +835,8 @@ function deckState(s){
 }
 function applyState(s){
   if(!s||typeof s!=='object')return;
-  document.body.className=(s.playing?'':(s.status==='idle'?'paused idle':(s.status==='processing'?'paused processing':'paused')))+(document.hidden?' hidden':'');
+  var _bc=(s.playing?'':(s.status==='idle'?'paused idle':(s.status==='processing'?'paused processing':'paused')))+(document.hidden?' hidden':'');
+  if(document.body.className!==_bc)document.body.className=_bc;
   deckState(s);
   serverStatus=s.status||'';
   serverMessage=s.message||'';
@@ -973,7 +980,7 @@ audio.addEventListener('loadedmetadata',function(){
   if(pendingSeek!==null){audio.currentTime=pendingSeek;pendingSeek=null;}
 });
 audio.addEventListener('playing',function(){
-  autoplayBlocked=false;
+  autoplayBlocked=false;okRetryCount=0;
   renderStatus();
 });
 audio.addEventListener('waiting',function(){
@@ -984,6 +991,7 @@ audio.addEventListener('error',function(){
   if(!currentKey||audioErrorFor===currentKey)return;
   if(!audioRetryDone&&wantPlay&&!pinBlocked){
     audioRetryDone=true;
+    pendingSeek=audio.currentTime>0.75?audio.currentTime:null;
     setTimeout(function(){try{audio.load();tryPlay();}catch(e){}},2500);
     setLocalStatus('Audio hiccup — retrying once…','info',4000);
     return;
@@ -1080,8 +1088,8 @@ document.addEventListener('keydown',function(e){
     }
     e.preventDefault();}
   else if(k===13){
-    if(audio.paused&&wantPlay){tryPlay();return;}
-    openSettings(pinRequired&&!PIN);}
+    if(audio.paused&&wantPlay&&okRetryCount<1){okRetryCount++;tryPlay();return;}
+    okRetryCount=0;openSettings(pinRequired&&!PIN);}
   else if(k===461){
     if(window.parent&&window.parent!==window){
       try{window.parent.postMessage({type:'la-discoteca:exit'},'*');}catch(e){}
