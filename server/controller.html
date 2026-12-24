@@ -217,7 +217,7 @@ var SERVER='',PIN='',healthOk=null,pinRequired=false,pinValidated=false,pinBlock
 var healthBusy=false,pollBusy=false,playBusy=false,uploadBusy=false,removeBusy=false,controlBusy=false;
 var pollFails=0,queueRemoveSupported=true,lastQueueSig='',lastConnSig='',storageOk=true;
 var localMsg=null,lastPlayUrl='',clearArmedUntil=0,lastShownServer='',lastShownPin='';
-var pendingControl=null,desiredPlaying=null,pendingSeekPos=null,pendingSeekUntil=0;
+var pendingControl=null,desiredPlaying=null,desiredPlayingAt=0,pendingSeekPos=null,pendingSeekUntil=0;
 var pendingVolume=null,lastVolRetry=0,seekSeq=0,lastSongSig='__';
 var searchResults=[],library={history:[],favourites:[]},searchBusy=false,searchToken=0;
 var libraryBusy=false,lastLibraryAt=0,lastLibrarySig='',favBusy=false,offsetBusy=false;
@@ -527,10 +527,10 @@ function checkHealth(){
     if(pinRequired&&PIN&&!pinValidated&&!pinBlocked){
       setConn('','● Connected — checking PIN…');
     }else if(missing.length){
-      setConn('ok','● Connected — '+SERVER,
+      setConn('ok','● Connected',
         'Connected, but the server is missing: '+missing.join(', ')+'.\nSongs may fail until that is installed on the Chromebook.','warn');
     }else{
-      setConn('ok','● Connected — '+SERVER);
+      setConn('ok','● Connected');
     }
     el('setupSteps').style.display='none';document.body.classList.add('connected');
     refreshPinUI();
@@ -937,7 +937,7 @@ function togglePlay(){
     return;
   }
   var base=(desiredPlaying!==null)?desiredPlaying:!!state.playing;
-  desiredPlaying=!base;
+  desiredPlaying=!base;desiredPlayingAt=Date.now();
   setPlayIcon(desiredPlaying); /* optimistic, no snap-back */
   control(desiredPlaying?'/resume':'/pause');
 }
@@ -1071,10 +1071,10 @@ function show(s){
   if(songSig!==lastSongSig){lastSongSig=songSig;
     el('song').textContent=s.song?(s.song.title||'—'):'—';
     el('song').title=s.song?(s.song.title||''):'';
-    el('artist').textContent=s.song?((s.song.artist||'')+(s.song.karaoke?'':'  ·  original vocals')):'';
+    el('artist').textContent=s.song?((s.song.artist||'')):'';
   }
   renderStatus();
-  if(desiredPlaying!==null&&!!s.playing===desiredPlaying)desiredPlaying=null;
+  if(desiredPlaying!==null&&((!!s.playing===desiredPlaying)||Date.now()-desiredPlayingAt>5000))desiredPlaying=null;
   setPlayIcon((desiredPlaying!==null)?desiredPlaying:!!s.playing);
   var proc=s.status==='processing',hasSong=!!s.song;
   el('playBtn').disabled=!hasSong||proc;

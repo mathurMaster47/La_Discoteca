@@ -98,7 +98,8 @@ FUNNEL_URL="${FUNNEL_URL%/}"
 case "$PORT" in ''|*[!0-9]*|0*) err "PORT='$PORT' is not a valid port (check $ENV_FILE)"; exit 1;; esac
 case "$POT_PORT" in ''|*[!0-9]*|0*) err "POT_PORT='$POT_PORT' is not a valid port"; exit 1;; esac
 [ "$PORT" -le 65535 ] && [ "$POT_PORT" -le 65535 ] || { err "PORT/POT_PORT must be 1-65535"; exit 1; }
-case "$FUNNEL_URL" in https://*.ts.net) ;; *) err "LA_DISCOTECA_FUNNEL_URL must be https://<name>.ts.net with no path/port"; exit 1;; esac
+printf '%s' "$FUNNEL_URL" | grep -Eq '^https://[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.ts\.net$' \
+  || { err "LA_DISCOTECA_FUNNEL_URL must be https://<name>.ts.net with no path/port"; exit 1; }
 
 # Repo clone: explicit config > folder this script sits in > known Chromebook path > fallbacks
 SCRIPT_DIR="$(cd "$(dirname "$0")" 2>/dev/null && pwd || echo "$HOME")"
@@ -255,8 +256,9 @@ start_tmux() { # start_tmux SESSION WORKDIR COMMAND LOGFILE
   log_kb="$(du -k "$log" 2>/dev/null | awk '{print $1}')"
   case "$log_kb" in ''|*[!0-9]*) : ;; *) [ "$log_kb" -gt 5120 ] && mv -f "$log" "$log.1" 2>/dev/null || true ;; esac
   inner="{ $cmd; echo \"[start.sh] $session exited rc=\$? at \$(date) — pane kept for logs; re-run ./start.sh to restart\"; sleep infinity; } 2>&1 | tee -a $(printf '%q' "$log")"
+  # 9>&- : tmux server must not inherit start.sh flock FD, else lock held forever
   tmux new-session -d -s "$session" -c "$workdir" \
-    "bash -o pipefail -lc $(printf '%q' "$inner")"
+    "bash -o pipefail -lc $(printf '%q' "$inner")" 9>&-
 }
 
 find_node() {
