@@ -1,4 +1,4 @@
-# 🪩 La Discoteca v1.3.11
+# 🪩 La Discoteca v1.3.12
 
 Karaoke: **TV = display + speaker**, **tablet/phone/laptop = controller**,
 **Chromebook (or Raspberry Pi 5 4GB) = server** that does the processing.

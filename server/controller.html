@@ -602,8 +602,12 @@ function renderStatus(){
   }
   if(s&&s.status==='processing'){
     st.className='proc';
-    st.innerHTML='<span class="spin"></span>'+esc(s.message||'Preparing…')+
-      '<br><span style="font-size:14px;opacity:.8">Working on the Chromebook — this can take a few minutes. The TV starts by itself; you can queue more songs meanwhile.</span>';
+    st.innerHTML='<span class="spin"></span>'+esc(s.message||'Preparing…');
+    return;
+  }
+  if(s&&s.status==='playing'&&s.message){
+    st.className='proc';
+    st.innerHTML='<span class="spin"></span>'+esc(s.message);
     return;
   }
   if(localMsg&&Date.now()<localMsg.until){

@@ -678,10 +678,10 @@ function renderStatus(){
     return;
   }
   if(serverStatus==='processing'){
-    setStatus((serverMessage||'Preparing…')+
-      '\nWorking on the Chromebook — this can take a few minutes. The song starts by itself.','proc');
+    setStatus(serverMessage||'Preparing…','proc');
     return;
   }
+  if(serverStatus==='playing'&&serverMessage){setStatus(serverMessage,'proc');return;}
   if(autoplayBlocked&&wantPlay){
     setStatus('Press OK on the remote to start the sound.','info');
     return;
@@ -899,7 +899,7 @@ function applyState(s){
       /* applyState above already loaded this song from state; loading it
          again here restarted the audio src (and lyrics fetch) every song. */
       var loadKey=c.value.id+'|'+(c.value.instance||'')+'|'+c.value.audio_url;
-      if(loadKey!==currentKey&&loadKey!==endedKey)loadSong(c.value,true);
+      if(loadKey!==currentKey&&loadKey!==endedKey)loadSong(c.value,true,c.value.start_pos||0);
     }
   }
   if(typeof s.volume==='number'&&Math.abs(audio.volume-s.volume)>0.01){

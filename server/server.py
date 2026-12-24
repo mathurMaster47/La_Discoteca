@@ -37,7 +37,7 @@ if not 1 <= PORT <= 65535:
     # PORT=0 binds a random ephemeral port while start.sh/Funnel wait on the
     # configured one; >65535 died later with a bare OverflowError.
     _fatal_env("PORT=%d" % PORT, "is not a usable port (1-65535)")
-VERSION = "1.3.11"
+VERSION = "1.3.12"
 STARTED_AT = time.time()
 PIN = os.environ.get("LA_DISCOTECA_PIN", "").strip()
 def _env_gb(name, default):
@@ -118,6 +118,9 @@ LOCK = threading.RLock()  # handlers assign job seq synchronously under LOCK
 JOB_LOCK = threading.Lock()  # one pipeline at a time: no parallel Demucs/Whisper OOM
 LYRICS_LOCK = threading.Lock()  # lyrics jobs serialised, but never block playback
 SEARCH_LOCK = threading.Lock()  # one yt-dlp search/playlist expansion at a time
+STRIP_LOCK = threading.Lock()  # one background Demucs at a time
+_STRIPPING = set()  # sids with a background strip queued/running
+_PREFETCHING = set()
 _qid=[0]
 _CLEANUP_LOCK = threading.Lock()  # one eviction scan at a time
 _STREAMS = {}  # sid -> open audio streams; eviction must skip these
@@ -180,7 +183,9 @@ def _clamp_duration(v, fallback=0):
     return _clamp_float(v, 0, 86400, fallback)
 
 def _truncate(v, limit):
-    return v.strip()[:limit] if isinstance(v, str) else ""
+    if not isinstance(v, str): return ""
+    # Lone surrogates (JSON "\ud800") used to 500 every /state encode.
+    return v.encode("utf-8", "replace").decode("utf-8").strip()[:limit]
 
 _SETTINGS = _read_json(SETTINGS_FILE, {})
 _LIBRARY = _read_json(LIBRARY_FILE, {})
@@ -1521,6 +1526,184 @@ def _start_thread(target, args=(), delay=None):
         log("could not start thread:", e)
         return False
 
+def _instrumental_file(folder):
+    for name in ("instrumental.mp3", "instrumental.wav"):
+        f = folder / name
+        try:
+            if f.is_file() and f.stat().st_size >= 2000:
+                return f
+        except OSError:
+            pass
+    return None
+
+def make_fast_instrumental(folder, original, duration):
+    """K12 centre-cancellation: L-R kills centre vocals instantly.
+    Bass/kick are centre too, so keep <120Hz mono and cancel only above.
+    Seconds via ffmpeg vs minutes of Demucs; Demucs swaps in later."""
+    fast = folder / "instrumental_fast.mp3"
+    if fast.is_file() and valid_audio(fast):
+        return fast
+    if not shutil.which("ffmpeg"):
+        return None
+    tmp = folder / "instrumental_fast.tmp.mp3"
+    filt = ("[0:a]asplit=2[low][high];"
+            "[low]lowpass=f=120,pan=stereo|c0=0.5*c0+0.5*c1|c1=0.5*c0+0.5*c1[bass];"
+            "[high]highpass=f=120,pan=stereo|c0=c0-c1|c1=c1-c0[diff];"
+            "[bass][diff]amix=inputs=2:normalize=0,alimiter=limit=0.95[out]")
+    r = run(["ffmpeg", "-y", "-v", "error", "-i", str(original),
+             "-filter_complex", filt, "-map", "[out]",
+             "-codec:a", "libmp3lame", "-b:a", "192k", str(tmp)],
+            timeout=120)
+    if r.returncode == 0 and tmp.is_file() and valid_audio(tmp):
+        tmp.replace(fast); Path(str(tmp)+".ok").unlink(missing_ok=True)
+        return fast
+    tmp.unlink(missing_ok=True)
+    log("fast instrumental failed:", (r.stderr or "")[-200:])
+    return None
+
+def strip_vocals(folder, original, duration, cancel_check=None, progress=None):
+    """Demucs -> instrumental.mp3 (192k, ~10x smaller than WAV over Funnel).
+    Returns True on success. progress(pct) called while running."""
+    outdir = folder / "demucs"
+    shutil.rmtree(outdir, ignore_errors=True)
+    started = mono()
+    # Measured on Chromebook N100: ~0.8x song length. Estimate only.
+    expected = max(20.0, (duration or 180) * 0.85)
+    stop_evt = threading.Event()
+    def _tick():
+        while not stop_evt.wait(3):
+            if progress:
+                try: progress(min(95, int((mono() - started) / expected * 100)))
+                except Exception: pass
+    ticker = threading.Thread(target=_tick, daemon=True); ticker.start()
+    try:
+        overlap = os.environ.get("DEMUCS_OVERLAP") or "0.1"
+        r = run([sys.executable, "-m", "demucs", "--two-stems", "vocals",
+                 "-n", os.environ.get("DEMUCS_MODEL") or "htdemucs",
+                 "--segment", "7", "--overlap", overlap,
+                 "-o", str(outdir), str(original)],
+                timeout=DEMUCS_TIMEOUT_S, cancel_check=cancel_check)
+    finally:
+        stop_evt.set()
+    if cancel_check and cancel_check():
+        shutil.rmtree(outdir, ignore_errors=True)
+        return False
+    found = []
+    if outdir.is_dir():
+        for f in outdir.rglob("no_vocals.wav"):
+            if valid_audio(f) and (r.returncode == 0
+                    or duration_close(probed_duration_cached(f), duration)):
+                found.append(f)
+    ok = False
+    if found:
+        target = folder / "instrumental.mp3"
+        tmp = folder / "instrumental.tmp.mp3"
+        enc = run(["ffmpeg", "-y", "-v", "error", "-i", str(found[0]),
+                   "-codec:a", "libmp3lame", "-b:a", "192k", str(tmp)],
+                  timeout=180, cancel_check=cancel_check) if shutil.which("ffmpeg") else None
+        if enc is not None and enc.returncode == 0 and valid_audio(tmp):
+            tmp.replace(target); Path(str(tmp)+".ok").unlink(missing_ok=True); ok = True
+        else:
+            tmp.unlink(missing_ok=True)
+            atomic_copy(found[0], folder / "instrumental.wav")
+            ok = valid_audio(folder / "instrumental.wav")
+        if ok:
+            (folder / "instrumental.failed.json").unlink(missing_ok=True)
+    if not ok and r.returncode != -2:
+        _demucs_mark_failed(folder, original)
+        log("demucs failed:", (r.stderr or "")[-300:])
+    shutil.rmtree(outdir, ignore_errors=True)
+    if ok and progress:
+        try: progress(100)
+        except Exception: pass
+    return ok
+
+def _strip_and_swap(folder, sid, original, duration, instance):
+    """Background Demucs; swap TV from fast/original to karaoke in place."""
+    with STRIP_LOCK:
+        try:
+            if _instrumental_file(folder):
+                ok = True
+            else:
+                def cancelled():
+                    if _shutting_down.is_set(): return True
+                    with LOCK:
+                        # A newer song is being prepared: free the CPU.
+                        # (Prefetch strips have instance=None and only
+                        # cancel on shutdown/new processing job too.)
+                        return STATE["status"] == "processing"
+                def progress(pct):
+                    with LOCK:
+                        song = STATE.get("song") or {}
+                        if song.get("id") == sid and song.get("instance") == instance \
+                                and STATE["status"] in ("playing", "paused"):
+                            STATE["message"] = "Stripping vocals… %d%%" % pct
+                ok = strip_vocals(folder, original, duration,
+                                  cancel_check=cancelled, progress=progress)
+            if not ok:
+                with LOCK:
+                    song = STATE.get("song") or {}
+                    if song.get("id") == sid and song.get("instance") == instance:
+                        STATE["message"] = ""
+                return
+            with LOCK:
+                song = STATE.get("song") or {}
+                if song.get("id") != sid or song.get("instance") != instance \
+                        or STATE["status"] not in ("playing", "paused"):
+                    return  # cached for replay; do not hijack playback
+                pos = now_pos()
+                song = dict(song); song["karaoke"] = True
+                song["audio_url"] = "/audio/" + sid + "?mode=karaoke&v=%d" % instance
+                song["start_pos"] = round(pos, 2)
+                STATE["song"] = song; STATE["message"] = ""
+                STATE["position"] = pos; STATE["position_at"] = mono()
+                set_command("load", song)
+                log("karaoke ready, swapped at %.1fs" % pos, sid)
+        finally:
+            with LOCK:
+                _STRIPPING.discard(sid)
+
+def queue_strip(folder, sid, original, duration, instance):
+    with LOCK:
+        if sid in _STRIPPING:
+            return
+        _STRIPPING.add(sid)
+    if not _start_thread(_strip_and_swap, args=(folder, sid, original, duration, instance)):
+        with LOCK:
+            _STRIPPING.discard(sid)
+
+def maybe_prefetch():
+    """Prepare queue[0] (download + strip) while current song plays."""
+    with LOCK:
+        if STATE["status"] not in ("playing", "paused") or not STATE["queue"]:
+            return
+        job = dict(STATE["queue"][0])
+        key = job_key(job)
+        if not key or key in _PREFETCHING:
+            return
+        _PREFETCHING.add(key)
+        seq = STATE["job_seq"]
+    job["_prefetch"] = True; job["_seq"] = seq
+    def _run():
+        try:
+            # JOB_LOCK serialises with real jobs; a real Play bumps job_seq,
+            # which makes this prefetch stale and cancels its subprocesses.
+            while not JOB_LOCK.acquire(timeout=0.5):
+                with LOCK:
+                    if STATE["job_seq"] != seq:
+                        return
+            try:
+                _process_song(job)
+            finally:
+                JOB_LOCK.release()
+        finally:
+            with LOCK:
+                _PREFETCHING.discard(key)
+    if not _start_thread(_run):
+        with LOCK:
+            _PREFETCHING.discard(key)
+
+
 def process_song(job):
     # A superseded job must abandon while WAITING, not queue a thread
     # behind a 30-minute Demucs run: repeated Play presses otherwise pile
@@ -1537,6 +1720,7 @@ def process_song(job):
 def _process_song(job):
     """job: {url|local_file, karaoke, title?} Runs in background thread."""
     karaoke = job.get("karaoke", True)
+    prefetch = bool(job.get("_prefetch"))
     seq = job.get("_seq")
     def stale():
         if _shutting_down.is_set():
@@ -1546,9 +1730,10 @@ def _process_song(job):
         with LOCK:
             if stale():
                 return
-            STATE["status"] = "processing"; STATE["playing"] = False
-            STATE["message"] = "Starting…"
-            STATE["_processing_key"] = job.get("_key")
+            if not prefetch:
+                STATE["status"] = "processing"; STATE["playing"] = False
+                STATE["message"] = "Starting…"
+                STATE["_processing_key"] = job.get("_key")
         STATE["deps"] = deps_cached()
         local = job.get("local_file") if isinstance(job.get("local_file"), str) else None
         job_title = _truncate(job.get("title"), TITLE_MAX) or None
@@ -1631,7 +1816,8 @@ def _process_song(job):
                 # !is_live: a live stream otherwise downloads until the 600s
                 # timeout, three attempts in a row. Duration cap likewise.
                 match = "!is_live" + (" & duration <= %d" % MAX_DURATION_S if MAX_DURATION_S else "")
-                common = ["-f", "bestaudio/best", "-x", "--audio-format", "mp3", "--write-info-json",
+                common = ["-f", "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio/best",
+                          "-N", "4", "--write-info-json",
                           "--match-filter", match, "--max-filesize", "300M",
                           "--retries", "3", "--fragment-retries", "3",
                           "--socket-timeout", "30", "--no-warnings", "--no-playlist",
@@ -1641,7 +1827,8 @@ def _process_song(job):
                 r = None
                 for i, extra in enumerate(attempts):
                     if stale(): return
-                    with LOCK: STATE["message"] = "Downloading…" if i == 0 else "Download hit a snag, retrying another way…"
+                    with LOCK:
+                        if not prefetch: STATE["message"] = "Downloading…" if i == 0 else "Download hit a snag, retrying another way…"
                     for part in folder.glob("*.part"): part.unlink(missing_ok=True)
                     r = run(base + extra + common, timeout=600, cancel_check=stale)
                     if stale(): return
@@ -1662,17 +1849,19 @@ def _process_song(job):
                         break  # age/private/live/upcoming: other clients won't fix it
                 if original is None:
                     raise RuntimeError(friendly_ytdlp_error((r.stderr or "") + (r.stdout or "")))
-                # Subtitles are optional: separate best-effort pass, native tracks
-                # first (auto-translated tracks draw 429s), failure never blocks audio.
+                # Subtitles optional + slow (up to 120s): background thread
+                # parallel with stripping/playback, never on the critical path.
                 if not stale():
-                    try:
-                        run(base + ["--skip-download", "--write-subs", "--write-auto-subs",
-                                    "--sub-langs", "en,hi,es", "--sub-format", "vtt",
-                                    "--ignore-errors", "--no-warnings", "--socket-timeout", "20",
-                                    "-o", str(folder / "original.%(ext)s"), "--", yt_url(vid)],
-                            timeout=120, cancel_check=stale)
-                    except Exception:
-                        pass
+                    def _subs(folder=folder, vid=vid, base=base):
+                        try:
+                            run(base + ["--skip-download", "--write-subs", "--write-auto-subs",
+                                        "--sub-langs", "en,hi,es", "--sub-format", "vtt",
+                                        "--ignore-errors", "--no-warnings", "--socket-timeout", "20",
+                                        "-o", str(folder / "original.%(ext)s"), "--", yt_url(vid)],
+                                timeout=120)
+                        except Exception:
+                            pass
+                    _start_thread(_subs)
                 if (folder / "original.info.json").exists():
                     meta = _read_info_meta(folder)
                     title = _truncate(next((meta[k] for k in ("track", "title")
@@ -1706,81 +1895,41 @@ def _process_song(job):
                 pass
         audio_file = original
         karaoke_note = ""
+        pending_strip = False
+        fast_mode = False
         if karaoke:
-            instrumental = folder / "instrumental.wav"
-            _iprobed = probed_duration_cached(instrumental) if instrumental.exists() else 0
-            if instrumental.exists() and (not valid_audio(instrumental)
-                    or (duration and ffprobe_available() and _iprobed > 0
-                        and not duration_close(_iprobed, duration))):
+            instrumental = _instrumental_file(folder)
+            if instrumental is not None and (not valid_audio(instrumental)
+                    or (duration and ffprobe_available()
+                        and probed_duration_cached(instrumental) > 0
+                        and not duration_close(probed_duration_cached(instrumental), duration))):
                 log("discarding invalid/truncated cached instrumental", sid)
-                _discard_audio(instrumental)
-            if not instrumental.exists():
-                if not duration or duration > DEMUCS_MAX_S:
-                    karaoke_note = ("Vocals NOT stripped: song length unknown or over %d minutes. "
-                                    "Playing original." % (DEMUCS_MAX_S // 60))
-                elif not STATE["deps"]["demucs"]:
-                    karaoke_note = "Vocals NOT stripped: Demucs is not installed on the server. Playing original."
-                elif _demucs_recently_failed(folder, original):
-                    karaoke_note = ("Vocals NOT stripped: separation failed recently for this "
-                                    "song, playing original (retries after a day).")
-                elif free_ram_mb() < 1200:
-                    karaoke_note = "Vocals NOT stripped: server low on RAM (%dMB free). Playing original." % free_ram_mb()
-                else:
-                    with LOCK: STATE["message"] = "Stripping vocals… this can take a few minutes"
-                    outdir = folder / "demucs"
-                    # Clean first: a stale no_vocals.wav from a crashed run
-                    # (or an older model) must not be accepted as this run's
-                    # output when this run fails.
-                    shutil.rmtree(outdir, ignore_errors=True)
-                    # htdemucs, two-stems, CPU, segmented to limit RAM on 4GB Pi.
-                    # WAV stems are ~10MB/min: check disk before, not mid-write.
-                    # Budget from file size too: unknown duration + a big
-                    # low-bitrate upload otherwise under-budgets badly.
-                    try:
-                        src_mb = original.stat().st_size / (1024 * 1024)
-                    except Exception:
-                        src_mb = 0
-                    try:
-                        require_disk(int(300 + max((duration or 300) * 0.4,
-                                                   src_mb * 10)), "vocal stripping")
-                    except RuntimeError as e:
-                        karaoke_note = "Vocals NOT stripped: %s Playing original." % e
-                        r = None
-                    else:
-                        r = run([sys.executable, "-m", "demucs", "--two-stems", "vocals",
-                                 "-n", os.environ.get("DEMUCS_MODEL") or "htdemucs",
-                                 "--segment", "7", "-o", str(outdir), str(original)],
-                                timeout=DEMUCS_TIMEOUT_S,
-                                cancel_check=stale)
-                    if stale():
-                        shutil.rmtree(outdir, ignore_errors=True)
-                        return
-                    # Same truncation rule as downloads: a killed/timed-out
-                    # Demucs can leave a partial no_vocals.wav. Cache it only
-                    # on a clean exit or a length matching the original.
-                    found = []
-                    if r is not None and outdir.is_dir():
-                        for f in outdir.rglob("no_vocals.wav"):
-                            if valid_audio(f) and (r.returncode == 0
-                                    or duration_close(probed_duration_cached(f), duration)):
-                                found.append(f)
-                    if found:
-                        (folder / "instrumental.failed.json").unlink(missing_ok=True)
-                        atomic_copy(found[0], instrumental)
-                        if not valid_audio(instrumental):
-                            _discard_audio(instrumental)
-                            karaoke_note = "Vocals NOT stripped: separation produced invalid audio. Playing original."
-                    elif r is not None:
-                        _demucs_mark_failed(folder, original)
-                        log("demucs failed:", (r.stderr or "")[-300:])
-                        karaoke_note = "Vocals NOT stripped: separation failed/timed out. Playing original."
-                    # Stems are big; keep only the instrumental. The failure
-                    # path used to leave partial stems behind forever.
-                    shutil.rmtree(outdir, ignore_errors=True)
-            if instrumental.exists():
+                _discard_audio(instrumental); instrumental = None
+            if instrumental is not None:
                 audio_file = instrumental
+            elif not duration or duration > DEMUCS_MAX_S or not STATE["deps"]["demucs"] \
+                    or _demucs_recently_failed(folder, original) \
+                    or (free_ram_mb() < 1200 and not prefetch):
+                # No Demucs (now): K12 centre-cancel still beats original.
+                fast = make_fast_instrumental(folder, original, duration) if not prefetch else None
+                if fast is not None:
+                    audio_file = fast; fast_mode = True
+                else:
+                    karaoke_note = "Vocals NOT stripped. Playing original."
+                    karaoke = False
+            elif prefetch:
+                # Nobody waiting: strip now so queue advance is instant.
+                if strip_vocals(folder, original, duration, cancel_check=stale):
+                    audio_file = _instrumental_file(folder) or original
+                else:
+                    karaoke = False
             else:
-                karaoke = False  # audio_url must point at original, not missing instrumental
+                # Instant K12 centre-cancel now, Demucs swaps in when ready.
+                fast = make_fast_instrumental(folder, original, duration)
+                if fast is not None:
+                    audio_file = fast; fast_mode = True
+                karaoke_note = "Stripping vocals… 0%"
+                pending_strip = True
 
         if stale(): return
         lyrics_file = folder / "lyrics.json"
@@ -1805,6 +1954,8 @@ def _process_song(job):
                 if p.is_file():
                     keep.add(local_sid(p))
         cleanup_cache(keep_ids=keep)
+        if prefetch:
+            return
         with LOCK:
             if stale():
                 return
@@ -1815,7 +1966,8 @@ def _process_song(job):
             # single command slot before the TV polled (volume/pause race).
             song = {"id": sid, "title": title, "artist": artist, "duration": duration,
                     "karaoke": karaoke, "instance": instance,
-                    "audio_url": "/audio/" + sid + ("?mode=karaoke" if karaoke else "?mode=original")
+                    "audio_url": "/audio/" + sid + ("?mode=fast" if fast_mode else
+                                 "?mode=karaoke" if karaoke else "?mode=original")
                                  + "&v=%d" % instance,
                     "lyrics_url": "/lyrics/" + sid}
             STATE["song"] = song; STATE["status"] = "playing"; STATE["playing"] = True
@@ -1827,9 +1979,14 @@ def _process_song(job):
             STATE["failures"] = 0
             set_command("load", song)
             record_history(song)  # RLock: safe under LOCK; local files skipped
+        if pending_strip:
+            queue_strip(folder, sid, original, duration, instance)
+        maybe_prefetch()
     except Exception as e:
         if stale(): return
         log("job failed:", e)
+        if prefetch:
+            return
         with LOCK:
             # Re-check inside LOCK: a newer Play may have reserved its job
             # between the check above and acquiring LOCK, and this stale
@@ -2332,12 +2489,14 @@ class Handler(BaseHTTPRequestHandler):
             if not sid: return self._send(400, {"error": "bad id"})
             mode = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get("mode", ["karaoke"])[0]
             folder = DATA / sid
-            f = folder / "instrumental.wav" if mode == "karaoke" else None
-            try:
-                if f is not None and (not f.is_file() or f.stat().st_size < 2000):
-                    f = None
-            except OSError:
-                f = None
+            f = None
+            if mode == "karaoke":
+                f = _instrumental_file(folder) or (
+                    folder / "instrumental_fast.mp3"
+                    if (folder / "instrumental_fast.mp3").is_file() else None)
+            elif mode == "fast":
+                cand = folder / "instrumental_fast.mp3"
+                f = cand if cand.is_file() else _instrumental_file(folder)
             if f is None:
                 # Karaoke requested but no instrumental (stripping failed /
                 # not done yet): play the original instead of 404 silence.
@@ -2705,6 +2864,8 @@ class Handler(BaseHTTPRequestHandler):
                     # still start, not sit waiting for a Next that may never come.
                     if STATE["status"] in ("idle", "error"):
                         advance_queue(reset_failures=True)
+                    else:
+                        maybe_prefetch()
             elif path == "/queue-remove":
                 qid = body.get("qid")
                 if isinstance(qid, str) and qid:
