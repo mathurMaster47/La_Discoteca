@@ -60,9 +60,16 @@ button:disabled:active{transform:none}
 #status.info{display:block;color:#bfe9ff;background:rgba(0,209,255,.10);border-color:rgba(0,209,255,.40)}
 .controls{display:flex;align-items:center;justify-content:center;margin:20px 0 6px}
 .controls>*+*{margin-left:22px}
-#playBtn{width:84px;height:84px;border-radius:50%;font-size:32px;padding:0;display:flex;align-items:center;justify-content:center;
- box-shadow:0 14px 44px rgba(255,46,136,.55),0 0 34px rgba(180,77,255,.4)}
-.round{width:54px;height:54px;border-radius:50%;padding:0;font-size:20px;display:flex;align-items:center;justify-content:center}
+#playBtn{width:84px;height:84px;border-radius:50%;padding:0;display:flex;align-items:center;justify-content:center;color:#fff;
+ background:linear-gradient(135deg,#ff2e88,#b44dff 55%,#7b2ff7);border:1px solid rgba(255,255,255,.35);
+ box-shadow:0 14px 44px rgba(255,46,136,.55),0 0 34px rgba(180,77,255,.45),inset 0 1px 0 rgba(255,255,255,.35)}
+.round{width:54px;height:54px;border-radius:50%;padding:0;display:flex;align-items:center;justify-content:center;color:#fff;
+ background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.18);
+ box-shadow:0 6px 22px rgba(0,0,0,.45),0 0 16px rgba(0,209,255,.18)}
+.controls svg{display:block;fill:#fff;filter:drop-shadow(0 0 6px rgba(255,255,255,.55))}
+#playBtn svg{width:34px;height:34px;margin-left:4px}
+#playBtn.playing svg{margin-left:0}
+.round svg{width:24px;height:24px}
 input[type=range]{flex:1;min-width:0;-webkit-appearance:none;appearance:none;height:6px;border-radius:99px;outline:none;
  background:linear-gradient(92deg,#ff2e88,#00d1ff);cursor:pointer}
 input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:24px;height:24px;border-radius:50%;background:#fff;
@@ -185,9 +192,9 @@ input[type=file]:focus:not(:focus-visible) + .filelbl{outline:none}
 <div class="card">
 <div id="song">—</div><div id="artist"></div><div id="status" aria-live="polite"></div>
 <div class="controls">
-<button class="alt round" id="restartBtn" onclick="restart()" aria-label="Restart" disabled>↺</button>
-<button id="playBtn" onclick="togglePlay()" aria-label="Play or pause" disabled>▶</button>
-<button class="alt round" id="nextBtn" onclick="nextSong()" aria-label="Next" disabled>⏭</button>
+<button class="alt round" id="restartBtn" onclick="restart()" aria-label="Restart" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5V1L6.5 5.5 12 10V6a6 6 0 1 1-6 6H4a8 8 0 1 0 8-7z"/></svg></button>
+<button id="playBtn" onclick="togglePlay()" aria-label="Play or pause" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4.5v15l13-7.5z"/></svg></button>
+<button class="alt round" id="nextBtn" onclick="nextSong()" aria-label="Next" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5v14l9-7zM15 5h3.5v14H15z"/></svg></button>
 </div>
 <div class="row"><input id="seek" type="range" min="0" max="1000" value="0" aria-label="Seek" disabled><span id="time" class="time">0:00 / 0:00</span></div>
 <div class="row"><span class="lbl">Volume</span><input id="vol" type="range" min="0" max="100" value="80" aria-label="Volume"><span id="volPct" class="offsetval">80%</span></div>
@@ -216,6 +223,10 @@ var searchResults=[],library={history:[],favourites:[]},searchBusy=false,searchT
 var libraryBusy=false,lastLibraryAt=0,lastLibrarySig='',favBusy=false,offsetBusy=false;
 var clearHistoryArmedUntil=0;
 function el(id){return document.getElementById(id)}
+var ICON_PLAY='<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4.5v15l13-7.5z"/></svg>';
+var ICON_PAUSE='<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4.5h4.5v15H6zM13.5 4.5H18v15h-4.5z"/></svg>';
+function setPlayIcon(playing){var b=el('playBtn');var want=playing?ICON_PAUSE:ICON_PLAY;
+ if(b.innerHTML!==want)b.innerHTML=want;b.className=playing?'playing':'';}
 function esc(s){return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;')}
 function lsGet(k){try{return localStorage.getItem(k)}catch(e){storageOk=false;return null}}
 function lsSet(k,v){try{localStorage.setItem(k,v);return true}catch(e){storageOk=false;return false}}
@@ -768,7 +779,7 @@ function control(path,body,retried){
     }
     if(path==='/pause'||path==='/resume'){
       desiredPlaying=null;
-      if(state)el('playBtn').textContent=state.playing?'❚❚':'▶';
+      if(state)setPlayIcon(state.playing);
     }
     if(path==='/seek')pendingSeekPos=null;
     if(err.kind!=='pin')setLocalMsg(errText(err));
@@ -923,7 +934,7 @@ function togglePlay(){
   }
   var base=(desiredPlaying!==null)?desiredPlaying:!!state.playing;
   desiredPlaying=!base;
-  el('playBtn').textContent=desiredPlaying?'❚❚':'▶'; /* optimistic, no snap-back */
+  setPlayIcon(desiredPlaying); /* optimistic, no snap-back */
   control(desiredPlaying?'/resume':'/pause');
 }
 function nextSong(){desiredPlaying=null;pendingSeekPos=null;control('/next');}
@@ -1060,8 +1071,7 @@ function show(s){
   }
   renderStatus();
   if(desiredPlaying!==null&&!!s.playing===desiredPlaying)desiredPlaying=null;
-  el('playBtn').textContent=
-    ((desiredPlaying!==null)?desiredPlaying:!!s.playing)?'❚❚':'▶';
+  setPlayIcon((desiredPlaying!==null)?desiredPlaying:!!s.playing);
   var proc=s.status==='processing',hasSong=!!s.song;
   el('playBtn').disabled=!hasSong||proc;
   el('restartBtn').disabled=!hasSong||proc;
