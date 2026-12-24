@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """La Discoteca server — Pi 5 / Chromebook. Stdlib HTTP, optional yt-dlp/demucs/whisper."""
-import json, os, re, sys, time, threading, subprocess, shutil, mimetypes, urllib.request, urllib.parse, urllib.error, hmac, hashlib, signal, socket, unicodedata
+import json, os, re, sys, html, time, threading, subprocess, shutil, mimetypes, urllib.request, urllib.parse, urllib.error, hmac, hashlib, signal, socket, unicodedata
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -37,7 +37,7 @@ if not 1 <= PORT <= 65535:
     # PORT=0 binds a random ephemeral port while start.sh/Funnel wait on the
     # configured one; >65535 died later with a bare OverflowError.
     _fatal_env("PORT=%d" % PORT, "is not a usable port (1-65535)")
-VERSION = "1.3.14"
+VERSION = "1.3.15"
 STARTED_AT = time.time()
 PIN = os.environ.get("LA_DISCOTECA_PIN", "").strip()
 def _env_gb(name, default):
@@ -119,7 +119,7 @@ JOB_LOCK = threading.Lock()  # one pipeline at a time: no parallel Demucs/Whispe
 LYRICS_LOCK = threading.Lock()  # lyrics jobs serialised, but never block playback
 SEARCH_LOCK = threading.Lock()  # one yt-dlp search/playlist expansion at a time
 STRIP_LOCK = threading.Lock()  # one background Demucs at a time
-_STRIPPING = set()  # sids with a background strip queued/running
+_STRIPPING = {}  # sid -> instance with a background strip queued/running
 _PREFETCHING = set()
 _qid=[0]
 _CLEANUP_LOCK = threading.Lock()  # one eviction scan at a time
@@ -530,17 +530,19 @@ def translate_lines(lines, target="en"):
 # ---------------- lyrics ----------------
 def parse_lrc(lrc):
     lines = []
+    _off = re.search(r'\[offset:\s*([+-]?\d+)\]', lrc or '', re.I)
+    offset = int(_off.group(1))/1000.0 if _off else 0.0
     for raw in (lrc or "").splitlines():
         raw = raw.strip()
         # One line may carry several timestamps (repeated chorus):
         # [00:01.00][00:05.00]text -- old parser kept "[00:05.00]text" as text.
-        stamps = re.findall(r'\[(?:(\d+):)?(\d+):(\d+(?:\.\d+)?)\]', raw)
-        text = re.sub(r'^(\[(?:\d+:)?\d+:\d+(?:\.\d+)?\]\s*)+', '', raw).strip()
+        stamps = re.findall(r'\[(?:(\d+):)?(\d+):(\d+(?:[.,]\d+)?)\]', raw)
+        text = re.sub(r'<[^>]+>', '', re.sub(r'^(\[(?:\d+:)?\d+:\d+(?:[.,]\d+)?\]\s*)+', '', raw)).strip()
         # [mm:ss.xx] vs [hh:mm:ss.xx]: first group present means hours.
         for h, m, sec in stamps:
             if len(h) > 6 or len(m) > 6 or len(sec) > 12:
                 continue  # absurd digit counts: skip, never int()-crash
-            t = _clamp_float((int(h) * 3600 if h else 0) + int(m) * 60 + float(sec),
+            t = _clamp_float((int(h) * 3600 if h else 0) + int(m) * 60 + float(sec.replace(',', '.')) + offset,
                              0, 86400, 0)
             if text:
                 lines.append({"time": t, "text": text[:500]})
@@ -568,10 +570,14 @@ def pick_lrclib(results, title="", artist="", duration=0):
     if not cands:
         return None
     duration = _clamp_duration(duration)
+    def _tokens(x): return set(re.findall(r'[a-z0-9]+', (x or '').lower()))
+    want = _tokens(title) | _tokens(artist)
     def score(r):
         rd = _clamp_duration(r.get("duration"))
         diff = abs(rd - duration) if duration and rd else 9999
-        return (0 if r.get("syncedLyrics") else 1, diff)
+        got = _tokens(r.get("trackName")) | _tokens(r.get("artistName"))
+        overlap = len(want & got) / max(1, len(want)) if want else 0
+        return (0 if overlap >= 0.5 else 1, 0 if r.get("syncedLyrics") else 1, diff)
     cands.sort(key=score)
     best = cands[0]
     # A synced version minutes longer/shorter is worse than plain lyrics.
@@ -700,7 +706,7 @@ def parse_vtt(path):
             continue
         t = _clamp_float((int(m.group(1)) * 3600 if m.group(1) else 0)
                          + int(m.group(2)) * 60 + float(m.group(3)), 0, 86400, 0)
-        cue = ' '.join(re.sub(r'<[^>]+>', '', r).strip() for r in rows[stamp_at + 1:])
+        cue = html.unescape(' '.join(re.sub(r'<[^>]+>', '', r).strip() for r in rows[stamp_at + 1:]))
         cue = re.sub(r'\s+', ' ', cue).strip()
         if cue and (not lines or lines[-1]["text"] != cue):
             lines.append({"time": t, "text": cue[:500]})
@@ -1451,6 +1457,8 @@ def _build_lyrics(folder, sid, title, artist, duration, original, local):
             # LRCLIB/VTT payload with 100k lines would freeze the TV renderer
             try: lines = enrich_lyrics(lines)
             except Exception: pass
+            if not lines and not _relevant():
+                transient = True  # skipped: do not poison replay with none
             if folder.is_dir() and (lines or not transient):
                 payload = _dumps(
                     {"source": source, "synced": any(l.get("time") is not None for l in lines),
@@ -1570,7 +1578,7 @@ def make_fast_instrumental(folder, original, duration):
     tmp = folder / ("instrumental_fast.%d.tmp.mp3" % threading.get_ident())
     filt = ("[0:a]asplit=2[low][high];"
             "[low]lowpass=f=120,pan=stereo|c0=0.5*c0+0.5*c1|c1=0.5*c0+0.5*c1[bass];"
-            "[high]highpass=f=120,pan=stereo|c0=c0-c1|c1=c1-c0[diff];"
+            "[high]highpass=f=120,pan=stereo|c0=c0-c1|c1=c0-c1[diff];"
             "[bass][diff]amix=inputs=2:normalize=0,alimiter=limit=0.95[out]")
     r = run(["ffmpeg", "-y", "-v", "error", "-i", str(original),
              "-filter_complex", filt, "-map", "[out]",
@@ -1579,7 +1587,7 @@ def make_fast_instrumental(folder, original, duration):
     if r.returncode == 0 and tmp.is_file() and valid_audio(tmp):
         tmp.replace(fast); Path(str(tmp)+".ok").unlink(missing_ok=True)
         return fast
-    tmp.unlink(missing_ok=True)
+    tmp.unlink(missing_ok=True); fast.unlink(missing_ok=True)
     log("fast instrumental failed:", (r.stderr or "")[-200:])
     return None
 
@@ -1650,10 +1658,13 @@ def _strip_and_swap(folder, sid, original, duration, instance):
                 def cancelled():
                     if _shutting_down.is_set(): return True
                     with LOCK:
-                        # A newer song is being prepared: free the CPU.
-                        # (Prefetch strips have instance=None and only
-                        # cancel on shutdown/new processing job too.)
-                        return STATE["status"] == "processing"
+                        song = STATE.get("song") or {}
+                        if song.get("id") == sid and song.get("instance") == instance \
+                                and STATE["status"] in ("playing", "paused"):
+                            return False
+                        if sid == STATE.get("_processing_key"):
+                            return False
+                        return STATE["status"] == "processing" or True
                 def progress(pct):
                     with LOCK:
                         song = STATE.get("song") or {}
@@ -1666,7 +1677,7 @@ def _strip_and_swap(folder, sid, original, duration, instance):
                 with LOCK:
                     song = STATE.get("song") or {}
                     if song.get("id") == sid and song.get("instance") == instance:
-                        STATE["message"] = ""
+                        STATE["message"] = "Could not strip vocals fully."
                 return
             with LOCK:
                 song = STATE.get("song") or {}
@@ -1674,6 +1685,10 @@ def _strip_and_swap(folder, sid, original, duration, instance):
                         or STATE["status"] not in ("playing", "paused"):
                     return  # cached for replay; do not hijack playback
                 pos = now_pos()
+                dur = _clamp_duration(song.get("duration"))
+                if dur and pos > dur - 2:
+                    STATE["message"] = ""; return
+                pos = min(pos, max(0, dur - 1)) if dur else pos
                 song = dict(song); song["karaoke"] = True
                 song["audio_url"] = "/audio/" + sid + "?mode=karaoke&v=%d" % instance
                 song["start_pos"] = round(pos, 2)
@@ -1682,17 +1697,26 @@ def _strip_and_swap(folder, sid, original, duration, instance):
                 set_command("load", song)
                 log("karaoke ready, swapped at %.1fs" % pos, sid)
         finally:
+            requeue = None
             with LOCK:
-                _STRIPPING.discard(sid)
+                if _STRIPPING.get(sid) == instance:
+                    del _STRIPPING[sid]
+                song = STATE.get("song") or {}
+                if song.get("id") == sid and song.get("instance") not in (None, instance) \
+                        and STATE["status"] in ("playing", "paused") \
+                        and not _instrumental_file(folder):
+                    requeue = song.get("instance")
+            if requeue is not None:
+                queue_strip(folder, sid, original, duration, requeue)
 
 def queue_strip(folder, sid, original, duration, instance):
     with LOCK:
         if sid in _STRIPPING:
-            return
-        _STRIPPING.add(sid)
+            return  # finishing strip re-queues if instance changed
+        _STRIPPING[sid] = instance
     if not _start_thread(_strip_and_swap, args=(folder, sid, original, duration, instance)):
         with LOCK:
-            _STRIPPING.discard(sid)
+            _STRIPPING.pop(sid, None)
 
 def maybe_prefetch():
     """Prepare queue[0] (download + strip) while current song plays."""
@@ -2057,11 +2081,16 @@ def delete_song_cache(sid, delay=5):
         return
     def _del():
         with LOCK:
-            if sid == (STATE.get("song") or {}).get("id"): return
+            if sid == (STATE.get("song") or {}).get("id") \
+                    and STATE["status"] in ("playing", "paused"): return
+            if STATE["status"] == "processing" and sid != STATE.get("_processing_key"):
+                _start_thread(_del, delay=10); return
             if sid == STATE.get("_processing_key"): return
             if sid in _STRIPPING or sid in _lyrics_inflight:
                 _start_thread(_del, delay=20); return
-            if any(sid == yt_id(q.get("url") or "") for q in STATE["queue"]): return
+            if any(sid == yt_id(q.get("url") or "") or
+                   (q.get("local_file") and sid.startswith("local-"))
+                   for q in STATE["queue"]): return
             try: favs = {e["id"] for e in library_public()["favourites"]}
             except Exception: favs = set()
             if sid in favs: return
@@ -2072,7 +2101,8 @@ def delete_song_cache(sid, delay=5):
             # Remove the big audio files; keep lyrics/meta (KBs) so a
             # replay gets lyrics instantly instead of re-searching.
             for f in list(folder.glob("original.*")) + list(folder.glob("instrumental*")):
-                if f.name in ("lyrics.json", "meta.json"):
+                if f.name in ("lyrics.json", "meta.json", "instrumental.failed.json") \
+                        or f.name.endswith(".vtt"):
                     continue
                 try:
                     if f.is_dir(): shutil.rmtree(f, ignore_errors=True)
