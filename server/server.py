@@ -37,7 +37,7 @@ if not 1 <= PORT <= 65535:
     # PORT=0 binds a random ephemeral port while start.sh/Funnel wait on the
     # configured one; >65535 died later with a bare OverflowError.
     _fatal_env("PORT=%d" % PORT, "is not a usable port (1-65535)")
-VERSION = "1.3.12"
+VERSION = "1.3.13"
 STARTED_AT = time.time()
 PIN = os.environ.get("LA_DISCOTECA_PIN", "").strip()
 def _env_gb(name, default):
@@ -549,9 +549,11 @@ def parse_lrc(lrc):
 def clean_title(title):
     """YouTube titles defeat LRCLIB exact match: 'Song (Official Video) |
     Artist'. Strip packaging only, for the lyrics query (display unchanged)."""
-    t = re.sub(r'[\(\[][^\)\]]*(official|lyrics?|video|audio|hd|4k|visualiser|visualizer|mv|full song)[^\)\]]*[\)\]]',
+    t = re.sub(r'[\(\[][^\)\]]*(official|lyrics?|video|audio|hd|4k|visualiser|visualizer|mv|full song|karaoke|instrumental|backing track|on screen)[^\)\]]*[\)\]]',
                '', title or '', flags=re.I)
     t = t.split('|')[0]
+    t = re.sub(r'\b(with|w/)\s+lyrics?\b.*$', '', t, flags=re.I)
+    t = re.sub(r'\b(karaoke|instrumental)\s+(version|track)?\b.*$', '', t, flags=re.I)
     return re.sub(r'\s+', ' ', t).strip(' -') or (title or '')
 
 def clean_artist(artist):
@@ -588,6 +590,14 @@ def fetch_lrclib(title, artist="", duration=0):
             # Cap the read: a broken/hostile endpoint must not OOM the server.
             return json.loads(r.read(2 * 1024 * 1024).decode("utf-8", "replace"))
     title, artist = clean_title(_truncate(title, TITLE_MAX)), clean_artist(_truncate(artist, ARTIST_MAX))
+    # "Ed Sheeran - Sapphire (Karaoke Version)..." by "Zoom Karaoke Official":
+    # real artist is in the title, channel is packaging. LRCLIB missed this.
+    if " - " in title:
+        pre, post = title.split(" - ", 1)
+        if not artist or re.search(r'(?i)karaoke|lyrics|official|topic|records|music$', artist):
+            artist, title = pre.strip(), post.strip()
+        elif artist.lower() in pre.lower():
+            title = post.strip()
     duration = _clamp_duration(duration)
     exact_plain = None
     try:
@@ -2023,9 +2033,38 @@ def _reserve_job(job):
     STATE["_processing_karaoke"] = job.get("karaoke", True) is not False
     return job
 
+def delete_song_cache(sid, delay=5):
+    """Remove the file once done with it (user request). Favourites keep
+    their cache for instant replay; queued/current/in-use songs are kept."""
+    if not sid or not safe_sid(sid):
+        return
+    def _del():
+        with LOCK:
+            if sid == (STATE.get("song") or {}).get("id"): return
+            if sid == STATE.get("_processing_key"): return
+            if sid in _STRIPPING or sid in _lyrics_inflight:
+                _start_thread(_del, delay=20); return
+            if any(sid == yt_id(q.get("url") or "") for q in STATE["queue"]): return
+            try: favs = {e["id"] for e in library_public()["favourites"]}
+            except Exception: favs = set()
+            if sid in favs: return
+            with _STREAMS_LOCK:
+                if _STREAMS.get(sid):
+                    _start_thread(_del, delay=10); return
+            trash = DATA / (".evict-%s-%d" % (sid, time.time_ns()))
+            try: os.rename(DATA / sid, trash)
+            except OSError: return
+        shutil.rmtree(trash, ignore_errors=True)
+        log("removed finished song file", sid)
+    _start_thread(_del, delay=delay)
+
+
 def start_job(job):
     with LOCK:
+        old_id = (STATE.get("song") or {}).get("id")
         job = _reserve_job(job)
+    if old_id and old_id != job.get("_key"):
+        delete_song_cache(old_id)
     if not _start_thread(process_song, args=(job,)):
         with LOCK:
             if STATE["job_seq"] == job["_seq"] and STATE["status"] == "processing":
@@ -2039,6 +2078,7 @@ def start_job(job):
 def advance_queue(expected_id=None, expected_instance=None, reset_failures=False,
                   expected_error_seq=None):
     nxt = None
+    old_id = (STATE.get("song") or {}).get("id")
     with LOCK:
         if expected_error_seq is not None and \
                 (STATE["status"] != "error" or STATE["job_seq"] != expected_error_seq):
@@ -2077,6 +2117,8 @@ def advance_queue(expected_id=None, expected_instance=None, reset_failures=False
             STATE["message"] = ""; STATE["_pos_frozen"] = False
             STATE["_processing_key"] = None
             set_command("stop")
+    if old_id and (not nxt or old_id != nxt.get("_key")):
+        delete_song_cache(old_id)
     if nxt and not _start_thread(process_song, args=(nxt,)):
         with LOCK:
             # Put the song back: it was popped but never started, and a
