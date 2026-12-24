@@ -37,7 +37,7 @@ if not 1 <= PORT <= 65535:
     # PORT=0 binds a random ephemeral port while start.sh/Funnel wait on the
     # configured one; >65535 died later with a bare OverflowError.
     _fatal_env("PORT=%d" % PORT, "is not a usable port (1-65535)")
-VERSION = "1.3.13"
+VERSION = "1.3.14"
 STARTED_AT = time.time()
 PIN = os.environ.get("LA_DISCOTECA_PIN", "").strip()
 def _env_gb(name, default):
@@ -590,33 +590,44 @@ def fetch_lrclib(title, artist="", duration=0):
             # Cap the read: a broken/hostile endpoint must not OOM the server.
             return json.loads(r.read(2 * 1024 * 1024).decode("utf-8", "replace"))
     title, artist = clean_title(_truncate(title, TITLE_MAX)), clean_artist(_truncate(artist, ARTIST_MAX))
-    # "Ed Sheeran - Sapphire (Karaoke Version)..." by "Zoom Karaoke Official":
-    # real artist is in the title, channel is packaging. LRCLIB missed this.
+    duration = _clamp_duration(duration)
+    # Karaoke uploads flip title order both ways: "Ed Sheeran - Sapphire"
+    # and "Sapphire - Ed Sheeran", channel is packaging either way.
+    # Guessing one order missed lyrics; try both, synced wins.
+    pairs = [(title, artist)]
     if " - " in title:
         pre, post = title.split(" - ", 1)
-        if not artist or re.search(r'(?i)karaoke|lyrics|official|topic|records|music$', artist):
-            artist, title = pre.strip(), post.strip()
+        packaging = not artist or re.search(r'(?i)karaoke|lyrics|official|topic|records|music$', artist)
+        if packaging:
+            pairs = [(post.strip(), pre.strip()), (pre.strip(), post.strip())]
         elif artist.lower() in pre.lower():
-            title = post.strip()
-    duration = _clamp_duration(duration)
+            pairs = [(post.strip(), artist)]
+        elif artist.lower() in post.lower():
+            pairs = [(pre.strip(), artist)]
     exact_plain = None
-    try:
-        q = urllib.parse.urlencode({"track_name": title, "artist_name": artist,
-                                    **({"duration": int(duration)} if duration else {})})
-        data = get("https://lrclib.net/api/get?" + q)
-        if isinstance(data, dict) and isinstance(data.get("syncedLyrics"), str) \
-                and data["syncedLyrics"].strip():
-            return data
-        # Plain-only exact hit: still search, a synced version may exist.
-        exact_plain = data if isinstance(data, dict) and isinstance(
-            data.get("plainLyrics"), str) and data["plainLyrics"].strip() else None
-    except Exception:
-        pass
-    try:
-        q = urllib.parse.urlencode({"q": (artist + " " + title).strip()})
-        return pick_lrclib(get("https://lrclib.net/api/search?" + q), title, artist, duration) or exact_plain
-    except Exception:
-        return exact_plain
+    for t, a in pairs:
+        try:
+            q = urllib.parse.urlencode({"track_name": t, "artist_name": a,
+                                        **({"duration": int(duration)} if duration else {})})
+            data = get("https://lrclib.net/api/get?" + q)
+            if isinstance(data, dict) and isinstance(data.get("syncedLyrics"), str) \
+                    and data["syncedLyrics"].strip():
+                return data
+            if exact_plain is None and isinstance(data, dict) and isinstance(
+                    data.get("plainLyrics"), str) and data["plainLyrics"].strip():
+                exact_plain = data
+        except Exception:
+            pass
+    for t, a in pairs:
+        try:
+            q = urllib.parse.urlencode({"q": (a + " " + t).strip()})
+            hit = pick_lrclib(get("https://lrclib.net/api/search?" + q), t, a, duration)
+            if hit and hit.get("syncedLyrics"):
+                return hit
+            exact_plain = exact_plain or hit
+        except Exception:
+            pass
+    return exact_plain
 
 def enrich_lyrics(lines):
     texts = [l["text"] for l in lines]
@@ -1551,11 +1562,12 @@ def make_fast_instrumental(folder, original, duration):
     Bass/kick are centre too, so keep <120Hz mono and cancel only above.
     Seconds via ffmpeg vs minutes of Demucs; Demucs swaps in later."""
     fast = folder / "instrumental_fast.mp3"
-    if fast.is_file() and valid_audio(fast):
+    if fast.is_file() and valid_audio(fast) and (not duration or not ffprobe_available()
+            or duration_close(probed_duration_cached(fast), duration)):
         return fast
     if not shutil.which("ffmpeg"):
         return None
-    tmp = folder / "instrumental_fast.tmp.mp3"
+    tmp = folder / ("instrumental_fast.%d.tmp.mp3" % threading.get_ident())
     filt = ("[0:a]asplit=2[low][high];"
             "[low]lowpass=f=120,pan=stereo|c0=0.5*c0+0.5*c1|c1=0.5*c0+0.5*c1[bass];"
             "[high]highpass=f=120,pan=stereo|c0=c0-c1|c1=c1-c0[diff];"
@@ -1929,7 +1941,12 @@ def _process_song(job):
                     karaoke = False
             elif prefetch:
                 # Nobody waiting: strip now so queue advance is instant.
-                if strip_vocals(folder, original, duration, cancel_check=stale):
+                # STRIP_LOCK: background swap-strip must not run a second
+                # Demucs in parallel (RAM/CPU on N100/Pi).
+                with STRIP_LOCK:
+                    stripped = (not stale() and strip_vocals(
+                        folder, original, duration, cancel_check=stale))
+                if stripped:
                     audio_file = _instrumental_file(folder) or original
                 else:
                     karaoke = False
@@ -2051,10 +2068,18 @@ def delete_song_cache(sid, delay=5):
             with _STREAMS_LOCK:
                 if _STREAMS.get(sid):
                     _start_thread(_del, delay=10); return
-            trash = DATA / (".evict-%s-%d" % (sid, time.time_ns()))
-            try: os.rename(DATA / sid, trash)
-            except OSError: return
-        shutil.rmtree(trash, ignore_errors=True)
+            folder = DATA / sid
+            # Remove the big audio files; keep lyrics/meta (KBs) so a
+            # replay gets lyrics instantly instead of re-searching.
+            for f in list(folder.glob("original.*")) + list(folder.glob("instrumental*")):
+                if f.name in ("lyrics.json", "meta.json"):
+                    continue
+                try:
+                    if f.is_dir(): shutil.rmtree(f, ignore_errors=True)
+                    else: f.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            shutil.rmtree(folder / "demucs", ignore_errors=True)
         log("removed finished song file", sid)
     _start_thread(_del, delay=delay)
 
