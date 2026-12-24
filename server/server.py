@@ -37,7 +37,7 @@ if not 1 <= PORT <= 65535:
     # PORT=0 binds a random ephemeral port while start.sh/Funnel wait on the
     # configured one; >65535 died later with a bare OverflowError.
     _fatal_env("PORT=%d" % PORT, "is not a usable port (1-65535)")
-VERSION = "1.4.1"
+VERSION = "1.4.2"
 STARTED_AT = time.time()
 PIN = os.environ.get("LA_DISCOTECA_PIN", "").strip()
 def _env_gb(name, default):
@@ -1573,15 +1573,51 @@ def _mdx_model():
             return Path(cand)
     return None
 
+STRIP_STAMP_VERSION = 2  # bump when stripper params/model handling change
+
+def _strip_stamp():
+    model = _mdx_model()
+    try:
+        m = model.stat() if model else None
+        sig = [model.name, m.st_size, int(m.st_mtime)] if m else None
+    except OSError:
+        sig = None
+    return {"v": STRIP_STAMP_VERSION, "model": sig,
+            "step": os.environ.get("DISCOTECA_STRIP_STEP", "232"),
+            "compensate": os.environ.get("DISCOTECA_STRIP_COMPENSATE", "1.05")}
+
+def _write_strip_stamp(folder):
+    try: atomic_write(folder / "instrumental.stamp.json", _dumps(_strip_stamp()))
+    except Exception: pass
+
+def _instrumental_current(folder):
+    """Cached instrumental only if made by current stripper/model/params.
+    Missing stamp = pre-stamp cache: re-strip once so fixes reach it."""
+    f = _instrumental_file(folder)
+    if f is None:
+        return None
+    try:
+        rec = json.loads((folder / "instrumental.stamp.json").read_text())
+    except Exception:
+        return None
+    return f if rec == _strip_stamp() else None
+
+def _mdx_available():
+    return _mdx_model() is not None and bool(shutil.which("ffmpeg"))
+
 def strip_vocals_mdx(folder, original, duration, cancel_check=None, progress=None):
     """Rust MDX-Net KARA stripper (~realtime on N100, benchmarked 20.5s/20s
     vs Demucs 168s/20s). Falls back to Python ONNX, then Demucs."""
     model = _mdx_model()
-    if not model or not shutil.which("ffmpeg"):
+    # Whole-song spectrogram buffers: >15min risks OOM on 4-8GB machines.
+    if not model or not shutil.which("ffmpeg") or (duration or 0) > 900:
         return False
     target = folder / "instrumental.mp3"
     tmp = folder / "instrumental.tmp.mp3"
     rust = shutil.which("discoteca-strip") or str(Path.home() / ".apps/discoteca-strip")
+    # MDX is ~realtime; a hung stripper must not hold STRIP_LOCK for the
+    # 30-min Demucs timeout. 3x duration + slack, capped by that timeout.
+    mdx_timeout = min(DEMUCS_TIMEOUT_S, max(180, int((duration or 180) * 3) + 120))
     started = mono(); expected = max(15.0, (duration or 180) * 1.05)
     stop_evt = threading.Event()
     def _tick():
@@ -1590,39 +1626,45 @@ def strip_vocals_mdx(folder, original, duration, cancel_check=None, progress=Non
                 try: progress(min(95, int((mono()-started)/expected*100)))
                 except Exception: pass
     threading.Thread(target=_tick, daemon=True).start()
+    r = None
     try:
-        if Path(rust).is_file():
+        if Path(rust).is_file() and os.access(rust, os.X_OK):
             raw_in, raw_out = folder/"mdx_in.raw", folder/"mdx_out.raw"
-            r = run(["ffmpeg","-y","-v","error","-i",str(original),"-f","f32le",
-                     "-ac","2","-ar","44100",str(raw_in)], timeout=120, cancel_check=cancel_check)
-            if r.returncode != 0: return False
-            r = run(["sh","-c", "%s %s < %s > %s" % (
-                        shlex.quote(rust), shlex.quote(str(model)),
-                        shlex.quote(str(raw_in)), shlex.quote(str(raw_out)))],
-                    timeout=DEMUCS_TIMEOUT_S, cancel_check=cancel_check)
-            raw_in.unlink(missing_ok=True)
-            if r.returncode != 0:
-                raw_out.unlink(missing_ok=True); return False
-            r = run(["ffmpeg","-y","-v","error","-f","f32le","-ac","2","-ar","44100",
-                     "-i",str(raw_out),"-codec:a","libmp3lame","-b:a","192k",str(tmp)],
-                    timeout=180, cancel_check=cancel_check)
-            raw_out.unlink(missing_ok=True)
-        else:
+            try:
+                r = run(["ffmpeg","-y","-v","error","-i",str(original),"-f","f32le",
+                         "-ac","2","-ar","44100",str(raw_in)], timeout=120, cancel_check=cancel_check)
+                if r.returncode == 0:
+                    r = run(["sh","-c", "%s %s < %s > %s" % (
+                                shlex.quote(rust), shlex.quote(str(model)),
+                                shlex.quote(str(raw_in)), shlex.quote(str(raw_out)))],
+                            timeout=mdx_timeout, cancel_check=cancel_check)
+                if r.returncode == 0:
+                    r = run(["ffmpeg","-y","-v","error","-f","f32le","-ac","2","-ar","44100",
+                             "-i",str(raw_out),"-codec:a","libmp3lame","-b:a","192k",str(tmp)],
+                            timeout=180, cancel_check=cancel_check)
+            finally:
+                raw_in.unlink(missing_ok=True); raw_out.unlink(missing_ok=True)
+            if r is not None and r.returncode != 0 and not (cancel_check and cancel_check()):
+                log("rust stripper failed, trying python MDX:", (r.stderr or "")[-200:])
+                r = None
+        if r is None and not (cancel_check and cancel_check()):
+            # Rust missing/broken must not mean Demucs-or-nothing.
             r = run([sys.executable, str(ROOT/"mdx_strip.py"), str(original),
-                     str(model), str(tmp)], timeout=DEMUCS_TIMEOUT_S,
+                     str(model), str(tmp)], timeout=mdx_timeout,
                     cancel_check=cancel_check)
     finally:
         stop_evt.set()
-    if r.returncode == 0 and valid_audio(tmp) and (not duration or not ffprobe_available()
+    if r is not None and r.returncode == 0 and valid_audio(tmp) and (not duration or not ffprobe_available()
             or duration_close(probed_duration_cached(tmp), duration)):
         tmp.replace(target); Path(str(tmp)+".ok").unlink(missing_ok=True)
+        _write_strip_stamp(folder)
         (folder/"instrumental.failed.json").unlink(missing_ok=True)
         if progress:
             try: progress(100)
             except Exception: pass
         return True
     tmp.unlink(missing_ok=True)
-    log("mdx strip failed, falling back to Demucs:", (r.stderr or "")[-200:])
+    log("mdx strip failed, falling back to Demucs:", ((r.stderr or "")[-200:] if r else "cancelled"))
     return False
 
 def strip_vocals(folder, original, duration, cancel_check=None, progress=None):
@@ -1675,6 +1717,7 @@ def strip_vocals(folder, original, duration, cancel_check=None, progress=None):
             atomic_copy(found[0], folder / "instrumental.wav")
             ok = valid_audio(folder / "instrumental.wav")
         if ok:
+            _write_strip_stamp(folder)
             (folder / "instrumental.failed.json").unlink(missing_ok=True)
     if not ok and r.returncode != -2:
         _demucs_mark_failed(folder, original)
@@ -1689,7 +1732,7 @@ def _strip_and_swap(folder, sid, original, duration, instance):
     """Background Demucs; swap TV from fast/original to karaoke in place."""
     with STRIP_LOCK:
         try:
-            if _instrumental_file(folder):
+            if _instrumental_current(folder):
                 ok = True
             else:
                 def cancelled():
@@ -1741,7 +1784,7 @@ def _strip_and_swap(folder, sid, original, duration, instance):
                 song = STATE.get("song") or {}
                 if song.get("id") == sid and song.get("instance") not in (None, instance) \
                         and STATE["status"] in ("playing", "paused") \
-                        and not _instrumental_file(folder):
+                        and not _instrumental_current(folder):
                     requeue = song.get("instance")
             if requeue is not None:
                 queue_strip(folder, sid, original, duration, requeue)
@@ -1980,7 +2023,7 @@ def _process_song(job):
         karaoke_note = ""
         pending_strip = False
         if karaoke:
-            instrumental = _instrumental_file(folder)
+            instrumental = _instrumental_current(folder)
             if instrumental is not None and (not valid_audio(instrumental)
                     or (duration and ffprobe_available()
                         and probed_duration_cached(instrumental) > 0
@@ -1989,9 +2032,10 @@ def _process_song(job):
                 _discard_audio(instrumental); instrumental = None
             if instrumental is not None:
                 audio_file = instrumental
-            elif not duration or duration > DEMUCS_MAX_S or not STATE["deps"]["demucs"] \
-                    or _demucs_recently_failed(folder, original) \
-                    or (free_ram_mb() < 1200 and not prefetch):
+            elif not duration or free_ram_mb() < 1200 \
+                    or ((not _mdx_available() or duration > 900) and (duration > DEMUCS_MAX_S
+                        or not STATE["deps"]["demucs"]
+                        or _demucs_recently_failed(folder, original))):
                 karaoke_note = "Vocals NOT stripped. Playing original."
                 karaoke = False
             elif prefetch:

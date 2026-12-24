@@ -1,4 +1,4 @@
-# 🪩 La Discoteca v1.4.1
+# 🪩 La Discoteca v1.4.2
 
 Karaoke: **TV = display + speaker**, **tablet/phone/laptop = controller**,
 **Chromebook (or Raspberry Pi 5 4GB) = server** that does the processing.
@@ -292,7 +292,12 @@ volume and the karaoke toggle also persist on the controller device.
   Python ONNX fallback `server/mdx_strip.py`, then Demucs fallback).
   Benchmarked on the N100 Chromebook, 20s clip: Rust MDX 20.5s, Python MDX
   34s, Demucs 168s, MDX Inst_HQ_3 156s. Centre-cancel (K12 trick) was
-  removed: vocals not stripped well enough. Original plays while stripping,
+  removed: vocals not stripped well enough. v1.4.2: evenly-spaced chunks
+  (step 232, no duplicate tail chunk), ORT Level3, peak-scale not hard-clip,
+  sub-bass bins protected, Rust->Python->Demucs fallback on any failure,
+  MDX works without Demucs installed, cached instrumentals stamped so
+  stripper fixes re-strip old cache. Tune with DISCOTECA_STRIP_THREADS /
+  DISCOTECA_STRIP_STEP / DISCOTECA_STRIP_COMPENSATE. Original plays while stripping,
   karaoke swaps in place when ready. Non-karaoke plays original audio.
   Training our own model: feasible later (small U-Net spectrogram mask,
   MUSDB18 + Demucs-distilled targets, ONNX export), but days of training

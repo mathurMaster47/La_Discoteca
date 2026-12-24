@@ -1,7 +1,7 @@
 // discoteca-strip: MDX-Net ONNX instrumental inference in Rust.
 // stdin: interleaved f32le stereo 44.1kHz. stdout: same, vocals removed.
 // Usage: discoteca-strip <model.onnx> < in.raw > out.raw
-use ort::{environment::Environment, session::Session, value::Tensor};
+use ort::{session::{builder::GraphOptimizationLevel, Session}, value::Tensor};
 use rustfft::{num_complex::Complex, FftPlanner};
 use std::io::{Read, Write};
 
@@ -13,9 +13,16 @@ const BINS: usize = N_FFT / 2 + 1;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let model = std::env::args().nth(1).expect("usage: discoteca-strip <model.onnx>");
+    let env_usize = |k: &str, d: usize| std::env::var(k).ok()
+        .and_then(|v| v.parse::<usize>().ok()).filter(|&v| v > 0).unwrap_or(d);
+    let threads = env_usize("DISCOTECA_STRIP_THREADS", 4).min(16);
+    let max_gap = env_usize("DISCOTECA_STRIP_STEP", 232).clamp(64, DIM_T);
+    let compensate: f32 = std::env::var("DISCOTECA_STRIP_COMPENSATE").ok()
+        .and_then(|v| v.parse().ok()).filter(|v: &f32| *v > 0.5 && *v < 1.5).unwrap_or(1.05);
     let mut raw = Vec::new();
     std::io::stdin().read_to_end(&mut raw)?;
     let n = raw.len() / 8;
+    if n == 0 { return Ok(()); }
     let mut audio = vec![vec![0f32; n], vec![0f32; n]];
     for i in 0..n {
         for ch in 0..2 {
@@ -56,26 +63,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let env = ort::init().build()?;
     let mut session = Session::builder(&env)?
-        .with_intra_threads(4)?
+        .with_optimization_level(GraphOptimizationLevel::Level3)?
+        .with_parallel_execution(false)?
+        .with_intra_threads(threads)?
+        .with_inter_threads(1)?
         .commit_from_file(model)?;
-    let mut result = spec.clone();
-    for b in 0..DIM_F {
-        for f in 0..frames {
-            result[0][b][f] = Complex::new(0.0, 0.0);
-            result[1][b][f] = Complex::new(0.0, 0.0);
-        }
+    // No full clone: model bins start at zero, only Nyquist bin is kept.
+    let mut result = vec![vec![vec![Complex::new(0f32, 0f32); frames]; BINS]; 2];
+    for ch in 0..2 {
+        for f in 0..frames { result[ch][BINS - 1][f] = spec[ch][BINS - 1][f]; }
     }
     let mut weight = vec![0f32; frames];
-    let step = 224;
-    let mut starts: Vec<usize> = (0..frames.saturating_sub(DIM_T) + 1).step_by(step).collect();
-    if frames > DIM_T && *starts.last().unwrap() != frames - DIM_T {
-        starts.push(frames - DIM_T);
-    }
-    if starts.is_empty() {
-        starts.push(0);
-    }
+    // Evenly spaced starts: no near-duplicate tail chunk, overlap spread
+    // evenly. max_gap 232 = min 24-frame overlap (was fixed 224 + tail).
+    let starts: Vec<usize> = if frames <= DIM_T {
+        vec![0]
+    } else {
+        let span = frames - DIM_T;
+        let chunks = (span + max_gap - 1) / max_gap + 1;
+        (0..chunks).map(|i| i * span / (chunks - 1)).collect()
+    };
+    let w: Vec<f32> = (0..DIM_T)
+        .map(|i| 0.1 + 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / (DIM_T - 1) as f32).cos())
+        .collect();
+    let mut x = vec![0f32; 4*DIM_F*DIM_T];
     for &s in &starts {
-        let mut x = vec![0f32; 4*DIM_F*DIM_T];
         let idx = |c:usize,b:usize,t:usize| (c*DIM_F+b)*DIM_T+t;
         for b in 0..DIM_F {
             for t in 0..DIM_T {
@@ -87,12 +99,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        let outputs = session.run(ort::inputs![Tensor::from_array(([1usize,4,DIM_F,DIM_T], x))?])?;
+        let outputs = session.run(ort::inputs![Tensor::from_array(([1usize,4,DIM_F,DIM_T], x.clone()))?])?;
         let (_shape, y) = outputs[0].try_extract_tensor::<f32>()?;
-        let w: Vec<f32> = (0..DIM_T)
-            .map(|i| 0.1 + 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / (DIM_T - 1) as f32).cos())
-            .collect();
-        for b in 0..DIM_F {
+        // Skip first 3 bins (~<32Hz): predicted sub-bass must not cancel kick.
+        for b in 3..DIM_F {
             for t in 0..DIM_T {
                 if s + t < frames {
                     result[0][b][s + t] += Complex::new(y[idx(0,b,t)], y[idx(1,b,t)]) * w[t];
@@ -139,13 +149,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
+    let mut peak = 0f32;
+    for ch in 0..2 {
+        for i in 0..n {
+            out[ch][pad + i] = audio[ch][i]
+                - compensate * out[ch][pad + i] / norm[pad + i].max(1e-8);
+            peak = peak.max(out[ch][pad + i].abs());
+        }
+    }
+    // Peak-scale instead of hard clipping drum transients.
+    let gain = if peak > 0.99 { 0.99 / peak } else { 1.0 };
     let mut bytes = Vec::with_capacity(n * 8);
     for i in 0..n {
         for ch in 0..2 {
-            let v = audio[ch][i] - 1.05 * out[ch][pad + i] / norm[pad + i].max(1e-8);
-            bytes.extend_from_slice(&v.clamp(-1.0, 1.0).to_le_bytes());
+            bytes.extend_from_slice(&(out[ch][pad + i] * gain).to_le_bytes());
         }
     }
-    std::io::stdout().write_all(&bytes)?;
+    let mut stdout = std::io::BufWriter::new(std::io::stdout());
+    stdout.write_all(&bytes)?;
+    stdout.flush()?;
     Ok(())
 }
