@@ -49,7 +49,7 @@ html,body{margin:0;height:100%;background:#050510;color:#fff;overflow:hidden;
 .jogRing{position:absolute;left:5px;top:5px;right:5px;bottom:5px;border-radius:50%;
  border:6px dashed rgba(255,255,255,.20);
  -webkit-animation:spin 16s linear infinite reverse;animation:spin 16s linear infinite reverse}
-.disc{will-change:transform;position:relative;width:38vmin;height:38vmin;max-width:430px;max-height:430px;border-radius:50%;
+.disc{will-change:transform;position:relative;width:33vmin;height:33vmin;max-width:380px;max-height:380px;border-radius:50%;
  background-color:#0d0d1a;background:repeating-radial-gradient(circle,#0d0d1a 0,#0d0d1a 5px,#1e1e34 5px,#1e1e34 11px);
  border:5px solid rgba(255,255,255,.16);
  box-shadow:0 24px 60px rgba(0,0,0,.75),inset 0 0 70px rgba(255,255,255,.07);
@@ -61,7 +61,6 @@ html,body{margin:0;height:100%;background:#050510;color:#fff;overflow:hidden;
 .disc:before{content:"";position:absolute;left:50%;top:50%;width:7%;height:7%;
  -webkit-transform:translate(-50%,-50%);transform:translate(-50%,-50%);border-radius:50%;
  background:#050510;z-index:2;box-shadow:inset 0 0 0 3px rgba(255,255,255,.28)}
-#discR{-webkit-animation-direction:reverse;animation-direction:reverse}
 #discR:after{background:radial-gradient(circle at 35% 32%,#8be9ff,#00d1ff 45%,#2456ff);
  box-shadow:inset 0 0 0 9px rgba(255,255,255,.16),0 0 34px rgba(0,209,255,.55)}
 .shine{position:absolute;left:15px;top:15px;right:15px;bottom:15px;border-radius:50%;z-index:1;pointer-events:none;
@@ -149,16 +148,17 @@ body.paused #eq span{-webkit-animation-play-state:paused;animation-play-state:pa
 .xCap:after{content:"";position:absolute;top:5px;bottom:5px;left:50%;width:3px;margin-left:-2px;border-radius:2px;
  background:#fff;box-shadow:0 0 9px rgba(255,255,255,.9)}
 /* ---------- lyrics / chrome ---------- */
-#lyrics{position:fixed;left:13vw;right:13vw;top:134px;bottom:calc(38vmin + 238px);overflow:hidden;text-align:center;z-index:2;
+#lyrics{position:fixed;left:13vw;right:13vw;top:134px;bottom:calc(33vmin + 238px);overflow:hidden;text-align:center;z-index:2;
  -webkit-mask-image:linear-gradient(transparent,#000 12%,#000 88%,transparent);
  mask-image:linear-gradient(transparent,#000 12%,#000 88%,transparent)}
+#lineWrap.empty{padding-top:12vh;padding-bottom:0}
 #lineWrap{transition:-webkit-transform .65s cubic-bezier(.22,1,.36,1);transition:transform .65s cubic-bezier(.22,1,.36,1);
  padding-top:20vh;padding-bottom:20vh}
-.line{padding:13px 20px;overflow-wrap:break-word;word-break:break-word;opacity:.42;transition:opacity .45s,-webkit-transform .45s;transition:opacity .45s,transform .45s}
+.line{padding:13px 20px;overflow-wrap:break-word;word-break:break-word;opacity:.55;transition:opacity .45s,-webkit-transform .45s;transition:opacity .45s,transform .45s}
 .line .orig{font-size:42px;font-weight:700;line-height:1.28}
 .line .translit{font-size:28px;color:#ffd166;margin-top:5px}
 .line .trans{font-size:26px;color:#9fd8ff;margin-top:3px}
-.line.active{opacity:1;-webkit-transform:scale(1.05);transform:scale(1.05)}
+.line.active{opacity:1;-webkit-transform:scale(1.02);transform:scale(1.02)}
 .line.active .orig{text-shadow:0 0 30px rgba(255,46,136,.85)}
 .line.near{opacity:.65}
 .line.noLyrics{opacity:1}
@@ -248,10 +248,10 @@ body.paused #eq span{-webkit-animation-play-state:paused;animation-play-state:pa
  #pinMsg{font-size:19px;margin-top:11px}
 }
 @media(max-width:1100px) and (min-height:601px){
- .disc{width:30vw;height:30vw}
+ .disc{width:33vmin;height:33vmin}
  #mixer{width:19vw;margin:0 12px;padding:2px 10px 0}
  #deck{padding:20px 20px 16px}
- #lyrics{left:6vw;right:6vw;bottom:calc(30vw + 196px)}
+ #lyrics{left:6vw;right:6vw;bottom:calc(33vmin + 196px)}
  .knob{width:30px;height:30px}
  .fader{height:90px}
 }
@@ -666,7 +666,7 @@ function setStatus(text,cls){
   if(sig===lastStatusSig)return;
   lastStatusSig=sig;
   var s=el('status');
-  el('eq').style.opacity=text?'0':'';
+  el('eq').style.opacity=(text&&cls==='err')?'0':'';
   if(!text){s.className='';s.textContent='';return;}
   s.className=cls||'info';
   s.textContent=text;
@@ -681,11 +681,11 @@ function renderStatus(){
     setStatus(serverMessage||'Preparing…','proc');
     return;
   }
-  if(serverStatus==='playing'&&serverMessage){setStatus(serverMessage,'proc');return;}
   if(autoplayBlocked&&wantPlay){
     setStatus('Press OK on the remote to start the sound.','info');
     return;
   }
+  if(serverStatus==='playing'&&serverMessage){setStatus(serverMessage,'proc');return;}
   if(localStatus&&Date.now()<localStatus.until){
     setStatus(localStatus.text,localStatus.cls);
     return;
@@ -705,10 +705,11 @@ function renderLyrics(){
   var html='';
   for(var i=0;i<lines.length;i++){
     html+='<div class="line" id="line'+i+'"><div class="orig">'+esc(lines[i].text)+'</div>';
-    if(lines[i].transliteration)html+='<div class="translit">'+esc(lines[i].transliteration)+'</div>';
-    if(lines[i].translation)html+='<div class="trans">'+esc(lines[i].translation)+'</div>';
+    if(typeof lines[i].transliteration==='string'&&lines[i].transliteration)html+='<div class="translit">'+esc(lines[i].transliteration)+'</div>';
+    if(typeof lines[i].translation==='string'&&lines[i].translation)html+='<div class="trans">'+esc(lines[i].translation)+'</div>';
     html+='</div>';
   }
+  el('lineWrap').className=lines.length?'':'empty';
   el('lineWrap').innerHTML=html||'<div class="line noLyrics"><div class="orig">&#9834;</div></div>';
   lineNodes=[];for(var j=0;j<lines.length;j++)lineNodes.push(el('line'+j));
   if(!lines.length){
@@ -723,7 +724,7 @@ function activeIndex(){
     var t=audio.currentTime+lyricsOffset,lo=0,hi=lines.length-1,idx=-1;
     while(lo<=hi){var mid=(lo+hi)>>1,lt=lines[mid].time;
       if(lt===null||lt===undefined||lt<=t){if(lt!==null&&lt!==undefined)idx=mid;lo=mid+1;}else hi=mid-1;}
-    return idx<0?0:idx;
+    return idx;
   }
   var dur=audio.duration||0;
   if(!dur||!isFinite(dur))return 0;
@@ -733,7 +734,7 @@ function activeIndex(){
 function updateLyrics(force){
   if(!lines.length)return;
   var base=activeIndex();
-  var idx=Math.max(0,Math.min(lines.length-1,base+manualOffset));
+  var idx=base<0?0:Math.max(0,Math.min(lines.length-1,base+manualOffset));
   manualOffset=idx-base;
   if(idx===lastIdx&&!force)return;
   var prev=lastIdx;lastIdx=idx;
@@ -760,20 +761,20 @@ function tryPlay(){
     if(wantPlay&&audio.paused){autoplayBlocked=true;renderStatus();}
   });
 }
-function loadSong(song,autoplay,startPos){
+function loadSong(song,autoplay,startPos,preserve){
   if(!song||!song.audio_url){
     setLocalStatus('The server sent a song with no audio address.\nOn the controller, press Play again; if it repeats, restart the server.','err',10000);
     return;
   }
   currentId=song.id;currentInstance=(typeof song.instance==='number')?song.instance:null;
-  currentKey=song.id+'|'+(song.instance||'')+'|'+song.audio_url;endedKey=null;manualOffset=0;pendingSeek=(typeof startPos==='number'&&startPos>0.75)?startPos:null;audioRetryDone=false;
+  currentKey=song.id+'|'+(song.instance||'')+'|'+song.audio_url;endedKey=null;if(!preserve)manualOffset=0;pendingSeek=preserve?(audio.currentTime||startPos||null):((typeof startPos==='number'&&startPos>0.75)?startPos:null);audioRetryDone=false;
   audioErrorFor='';
   el('song').textContent=(song.title||'')+(song.artist?' — '+song.artist:'');
   el('song').title=el('song').textContent;
-  lines=[];synced=false;renderLyrics(); /* never show the previous song's lyrics */
+  if(!preserve){lines=[];synced=false;renderLyrics();} /* swap keeps lyrics */
   audio.src=withPin(absoluteUrl(song.audio_url));
   if(autoplay===false){wantPlay=false;}else tryPlay();
-  var token=++lyricsToken;
+  var token=++lyricsToken;if(preserve)return;
   if(!song.lyrics_url){lines=[];renderLyrics();return;}
   var lyricsPath=song.lyrics_url.indexOf(SERVER)===0
     ?song.lyrics_url.slice(SERVER.length):song.lyrics_url;
@@ -842,7 +843,7 @@ function applyState(s){
   serverMessage=s.message||'';
   var nu=(s.queue&&s.queue.length)?('Up next: '+(s.queue[0].title||s.queue[0].url||'Song')):'';
   if(nu!==lastNextUp){lastNextUp=nu;var nEl=el('nextUp');nEl.textContent=nu;nEl.style.display=nu?'block':'none';}
-  if(!s.song&&s.status==='idle'&&currentKey){
+  if(!s.song&&s.status==='idle'&&(currentKey||el('song').textContent||lines.length)){
     wantPlay=false;autoplayBlocked=false;audio.pause();
     currentKey=null;currentId=null;currentInstance=null;lines=[];renderLyrics();el('song').textContent='';
   }
@@ -855,7 +856,7 @@ function applyState(s){
      also clear it. */
   if(endedKey&&(!s.song||key!==endedKey||
      (s.status!=='playing'&&s.status!=='paused')))endedKey=null;
-  if(s.song&&key!==currentKey&&key!==endedKey&&(s.status==='playing'||s.status==='paused'))loadSong(s.song,s.playing,s.position);
+  if(s.song&&key!==currentKey&&key!==endedKey&&(s.status==='playing'||s.status==='paused'))loadSong(s.song,s.playing,s.position,currentId===s.song.id&&currentInstance===s.song.instance);
   if(s.song&&!s.playing&&!audio.paused&&s.status==='paused'){wantPlay=false;audio.pause();}
   /* Replay the command RING, not just the single latest slot: a seek
      followed within the same second by a volume change used to lose the
@@ -899,7 +900,7 @@ function applyState(s){
       /* applyState above already loaded this song from state; loading it
          again here restarted the audio src (and lyrics fetch) every song. */
       var loadKey=c.value.id+'|'+(c.value.instance||'')+'|'+c.value.audio_url;
-      if(loadKey!==currentKey&&loadKey!==endedKey)loadSong(c.value,true,c.value.start_pos||0);
+      if(loadKey!==currentKey&&loadKey!==endedKey)loadSong(c.value,true,c.value.start_pos||0,currentId===c.value.id&&currentInstance===c.value.instance);
     }
   }
   if(typeof s.volume==='number'&&Math.abs(audio.volume-s.volume)>0.01){

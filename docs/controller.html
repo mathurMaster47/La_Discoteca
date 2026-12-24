@@ -1050,7 +1050,7 @@ function renderQueue(){
   var html='<b>Up next</b>';
   for(var i=0;i<q.length;i++){
     var j=q[i]||{};
-    html+='<div class="qrow"><span class="qtitle" title="'+esc(j.title||j.url||j.local_file||'Song')+'">'+(i+1)+'. '+esc(j.title||j.url||j.local_file||'Song')+'</span>';
+    html+='<div class="qrow"><span class="qtitle" title="'+esc(j.title||j.url||j.local_file||(j.local?'Local file':'Song'))+'">'+(i+1)+'. '+esc(j.title||j.url||j.local_file||(j.local?'Local file':'Song'))+'</span>';
     if(queueRemoveSupported){
       var safeQid=/^q[0-9]+-[0-9]+$/.test(j.qid||'')?j.qid:'';
       html+='<button class="qremove" '+(removeBusy?'disabled ':'')+'onclick="removeQueued(\''+safeQid+'\','+i+')" aria-label="Remove from queue">✕ Remove</button>';
@@ -1067,7 +1067,7 @@ function show(s){
   if(!s||typeof s!=='object'||s.error)return;
   state=s;
   if(s.status==='error'||s.status==='processing')localMsg=null;
-  var songSig=s.song?((s.song.id||'')+'|'+(s.song.instance||'')+'|'+(s.song.title||'')+'|'+(s.song.artist||'')):'';
+  var songSig=s.song?((s.song.id||'')+'|'+(s.song.instance||'')+'|'+(s.song.title||'')+'|'+(s.song.artist||'')+'|'+(s.song.karaoke?'k':'o')):'';
   if(songSig!==lastSongSig){lastSongSig=songSig;
     el('song').textContent=s.song?(s.song.title||'—'):'—';
     el('song').title=s.song?(s.song.title||''):'';
