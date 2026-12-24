@@ -76,13 +76,13 @@ function stopPinging(){
 function retry(){
   ready = false;
   showLoading();
-  frame.src = PAGES_URL + '?t=' + (new Date()).getTime();
+  frame.src = PAGES_URL + '?server=https://penguin.tailc2ebea.ts.net&t=' + (new Date()).getTime();
   armTimer();
   startPinging();
 }
 function exitApp(){
-  if(window.webOS && webOS.platformBack) webOS.platformBack();
-  else window.close();
+  try{ if(window.webOS && webOS.platformBack){ webOS.platformBack(); return; } }catch(e){}
+  try{ window.close(); }catch(e){}
 }
 window.addEventListener('message', function(e){
   if(e.origin !== PAGES_ORIGIN) return;
@@ -103,10 +103,18 @@ document.addEventListener('keydown', function(e){
   if(k === 461) exitApp();
   else if(k === 13 && !ready) retry();
 });
-frame.addEventListener('load', pingChild);
+frame.addEventListener('load', function(){
+  pingChild();
+  /* Fallback: if the child loaded but its ready message never arrives
+     (version skew), do not trap the user behind the overlay forever. */
+  setTimeout(function(){
+    if(!ready){ ready = true; stopPinging(); if(timer) clearTimeout(timer);
+      overlay.className = 'hidden'; try{ frame.focus(); }catch(e){} }
+  }, 6000);
+});
 /* Listener is registered above before the frame gets its src, so the
    child's first ready message cannot be missed; pinging covers the rest. */
-frame.src = PAGES_URL;
+frame.src = PAGES_URL + '?server=https://penguin.tailc2ebea.ts.net&t=' + (new Date()).getTime();
 armTimer();
 startPinging();
 </script></body></html>

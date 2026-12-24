@@ -267,14 +267,20 @@ find_node() {
 
 pot_rebuild_instructions() {
   local pot_root; pot_root="$(dirname "$POT_DIR")"
+  # Never print a recursive delete of a path we have not validated: a
+  # mistyped POT_DIR=$HOME/server would otherwise become rm -rf $HOME.
+  case "$POT_DIR" in
+    */pot/server|*/bgutil-ytdlp-pot-provider/server) : ;;
+    *) pot_root="" ;;
+  esac
   cat <<EOF
        The PO-token provider (Brainicism/bgutil-ytdlp-pot-provider, approved
        2026-12-23) is missing — if it lived in /tmp, Linux may have wiped it
        on reboot. Rebuild it once (POT_DIR=$POT_DIR):
          export PATH="\$HOME/.local/node24/bin:\$PATH"
-         rm -rf $pot_root        # only the partial/old provider copy
-         git clone https://github.com/Brainicism/bgutil-ytdlp-pot-provider.git $pot_root
-         cd $POT_DIR && npm ci && npx tsc && test -f build/main.js && echo BUILD-OK
+         ${pot_root:+rm -rf \"$pot_root\"   # only the partial/old provider copy}
+         git clone https://github.com/Brainicism/bgutil-ytdlp-pot-provider.git ${pot_root:+\"$pot_root\"}
+         cd \"$POT_DIR\" && npm ci && npx tsc && test -f build/main.js && echo BUILD-OK
          cd $REPO && ./start.sh
        Longer term: build it under \$HOME (e.g. \$HOME/pot/server) and set
        POT_DIR to that in $ENV_FILE, so reboots cannot wipe it.
@@ -612,6 +618,7 @@ if [ -n "${LA_DISCOTECA_PIN:-}" ]; then
     say "  PIN          : set in $ENV_FILE but NOT live in the running server — ./start.sh restart applies it. (Not printed here.)" ;;
   *) say "  PIN          : set in $ENV_FILE — you will need it in the controller/TV. (Not printed here.)" ;; esac
 elif [ "$FUNNEL_OK" -eq 1 ]; then
+  DEGRADED="${DEGRADED:+$DEGRADED; }no PIN set but Funnel is public"
   warn "No LA_DISCOTECA_PIN set, but Funnel is PUBLIC — anyone with the link can control playback."
   fix "set LA_DISCOTECA_PIN in $ENV_FILE, then ./start.sh restart"
 fi

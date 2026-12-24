@@ -1,4 +1,4 @@
-# 🪩 La Discoteca v1.3.7
+# 🪩 La Discoteca v1.3.8
 
 Karaoke: **TV = display + speaker**, **tablet/phone/laptop = controller**,
 **Chromebook (or Raspberry Pi 5 4GB) = server** that does the processing.
@@ -50,7 +50,7 @@ Then open:
 - Controller: `https://mathurmaster47.github.io/La_Discoteca/controller.html?server=https://penguin.tailc2ebea.ts.net`
 - Logs: `tmux attach -t discoteca` / `tmux attach -t pot` (Ctrl-b, d = detach),
   or `~/.local/state/la-discoteca/{server,pot}.log`
-- Stop: `tmux kill-session -t discoteca; tmux kill-session -t pot`
+- Stop: `tmux kill-session -t discoteca; tmux kill-session -t pot; tailscale funnel off`
 
 ### PIN / config
 
@@ -61,7 +61,7 @@ with the link can reach the server — so set a PIN there:
 ```bash
 # ~/.config/la-discoteca.env  (sourced as shell: no spaces around =, quote a
 # PIN with spaces/specials e.g. LA_DISCOTECA_PIN='my pin!'; never commit it)
-LA_DISCOTECA_PIN=<pick-a-real-one>
+LA_DISCOTECA_PIN='pick-a-real-one'
 PORT=8080
 #POT_DIR=$HOME/pot/server   # provider under ~/ so reboots cannot wipe it
 ```
@@ -253,16 +253,16 @@ ares-launch --device mathur2 com.mmaster54.ladiscoteca
 The `.ipk` only opens `https://mathurmaster47.github.io/La_Discoteca/` in a
 full-screen iframe, so **Pages must be enabled first** or you get the
 "Could not reach…" screen (OK retries, Back exits). First launch: the Pages
-TV screen shows the setup panel — press **OK**, type
-`http://<server-ip>:8765`, Enter to save. It is stored on the TV
+TV screen shows the setup panel — press **OK**, type the Funnel address
+`https://penguin.tailc2ebea.ts.net`, Enter to save. It is stored on the TV
 (localStorage for the Pages origin). Back (461) exits the app.
 Remove: `ares-install --device mathur2 --remove com.mmaster54.ladiscoteca`
 
 ## Controller
 
-- Pages: `https://mathurmaster47.github.io/La_Discoteca/controller.html`
-  (set the server address once, or add `?server=http://<server-ip>:8765`).
-- Fallback (recommended if blocked): `http://<server-ip>:8765/` — served by
+- Pages: `https://mathurmaster47.github.io/La_Discoteca/controller.html?server=https://penguin.tailc2ebea.ts.net`
+- Fallback: `https://penguin.tailc2ebea.ts.net/` (controller) and
+  `https://penguin.tailc2ebea.ts.net/tv` (TV deck) — served by
   the server itself, address filled in automatically.
 - `docs/controller.html` and `server/controller.html` are identical copies;
   edit one, copy it over the other. Same for `docs/index.html` / `server/tv.html`.
