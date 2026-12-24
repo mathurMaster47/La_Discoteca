@@ -37,7 +37,7 @@ if not 1 <= PORT <= 65535:
     # PORT=0 binds a random ephemeral port while start.sh/Funnel wait on the
     # configured one; >65535 died later with a bare OverflowError.
     _fatal_env("PORT=%d" % PORT, "is not a usable port (1-65535)")
-VERSION = "1.3.10"
+VERSION = "1.3.11"
 STARTED_AT = time.time()
 PIN = os.environ.get("LA_DISCOTECA_PIN", "").strip()
 def _env_gb(name, default):
@@ -584,6 +584,7 @@ def fetch_lrclib(title, artist="", duration=0):
             return json.loads(r.read(2 * 1024 * 1024).decode("utf-8", "replace"))
     title, artist = clean_title(_truncate(title, TITLE_MAX)), clean_artist(_truncate(artist, ARTIST_MAX))
     duration = _clamp_duration(duration)
+    exact_plain = None
     try:
         q = urllib.parse.urlencode({"track_name": title, "artist_name": artist,
                                     **({"duration": int(duration)} if duration else {})})
@@ -611,7 +612,7 @@ def enrich_lyrics(lines):
         l["translation"] = tl[:500] if isinstance(tl, str) else ""
     return lines
 
-def whisper_lines(audio_path):
+def whisper_lines(audio_path, cancel_check=None):
     """Transcribe in a child process with a hard timeout. In-process
     faster-whisper cannot be killed: a pathological file held LYRICS_LOCK
     (and ~GB RAM) forever, starving every later song's lyrics."""
@@ -638,7 +639,8 @@ def whisper_lines(audio_path):
         "print(json.dumps(out))\n")
     try:
         r = run([sys.executable, "-c", code, str(audio_path)],
-                timeout=WHISPER_TIMEOUT_S, max_output=4*1024*1024)
+                timeout=WHISPER_TIMEOUT_S, max_output=4*1024*1024,
+                cancel_check=cancel_check)
         if r.returncode != 0:
             log("whisper: child failed rc=%s" % r.returncode); return []
         data = json.loads((r.stdout or "[]").strip().splitlines()[-1])
@@ -752,7 +754,7 @@ def yt_playlist_id(url):
     return None
 
 def _ytdlp_base():
-    return ["yt-dlp"] if shutil.which("yt-dlp") else [sys.executable, "-m", "yt_dlp"]
+    return (["yt-dlp"] if shutil.which("yt-dlp") else [sys.executable, "-m", "yt_dlp"]) + ["--ignore-config"]
 
 def _flat_entries(args, timeout=45):
     """yt-dlp metadata only (--flat-playlist): never downloads audio.
@@ -896,8 +898,8 @@ def run(cmd, timeout=1800, cancel_check=None, max_output=512 * 1024):
         # stdin DEVNULL: a child prompting on the server's terminal (yt-dlp
         # overwrite/auth questions) hung until the timeout and ate input.
         child_env = {k: v for k, v in os.environ.items()
-                     if k not in ("LA_DISCOTECA_PIN",) and "SECRET" not in k
-                     and "TOKEN" not in k and "PASSWORD" not in k}
+                     if k not in ("LA_DISCOTECA_PIN",)
+                     and not re.search(r'(?i)(secret|token|password|passwd|api[_-]?key|credential|private[_-]?key)', k)}
         proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 start_new_session=True, env=child_env)
@@ -1093,15 +1095,15 @@ def _keep_ids(extra=()):
     thread; takes LOCK itself so queue/song cannot change mid-iteration."""
     with LOCK:
         keep = set(extra) | {yt_id(q.get("url") or "") for q in STATE["queue"]}
-        for q in STATE["queue"]:
-            if q.get("local_file"):
-                _p = DATA / "inbox" / Path(str(q["local_file"])).name
-                if _p.is_file(): keep.add(local_sid(_p))
+        _locals = [str(q["local_file"]) for q in STATE["queue"] if q.get("local_file")]
         if STATE.get("song"):
             keep.add(STATE["song"].get("id"))  # never delete what TV is playing
         if STATE.get("_processing_key"):
             keep.add(STATE["_processing_key"])
         keep |= set(_lyrics_inflight)  # never evict a folder Whisper is reading
+    for _lf in _locals:  # hashing up to 200MB must not hold LOCK
+        _p = DATA / "inbox" / Path(_lf).name
+        if _p.is_file(): keep.add(local_sid(_p))
     with _STREAMS_LOCK:
         keep |= {sid for sid, n in _STREAMS.items() if n > 0}
     return keep
@@ -1368,11 +1370,17 @@ def _build_lyrics(folder, sid, title, artist, duration, original, local):
     with LYRICS_LOCK:
         # Skipped songs queued behind the lock must not starve the song
         # actually playing: drop if no longer current/queued/processing.
-        with LOCK:
-            _relevant = (sid == (STATE.get("song") or {}).get("id")
-                         or sid == STATE.get("_processing_key")
-                         or sid in _keep_ids())
-        if not _relevant:
+        def _relevant():
+            # NOT _keep_ids(): it includes _lyrics_inflight, i.e. this job
+            # itself, so every skipped song looked relevant forever.
+            with LOCK:
+                if sid == (STATE.get("song") or {}).get("id"): return True
+                if sid == STATE.get("_processing_key"): return True
+                return any(sid == yt_id(q.get("url") or "") or
+                           (q.get("local_file") and sid == local_sid(
+                               DATA / "inbox" / Path(str(q["local_file"])).name))
+                           for q in STATE["queue"])
+        if not _relevant():
             return
         try:
             lyrics_file = folder / "lyrics.json"
@@ -1410,7 +1418,7 @@ def _build_lyrics(folder, sid, title, artist, duration, original, local):
                     log("lyrics: deferring Whisper, low RAM for", sid)
                     transient = True
                 else:
-                    lines, source = whisper_lines(original), "whisper"
+                    lines, source = whisper_lines(original, cancel_check=lambda: not _relevant()), "whisper"
                     if not lines:
                         source = "none"
             lines = lines[:600]  # a real song is nowhere near this; a hostile
@@ -1434,7 +1442,13 @@ def _build_lyrics(folder, sid, title, artist, duration, original, local):
         except Exception as e:
             log("lyrics build failed", sid, e)
 
+_local_sid_cache = {}
 def local_sid(src):
+    try:
+        st = src.stat(); key = (str(src), st.st_size, st.st_mtime_ns)
+        if key in _local_sid_cache: return _local_sid_cache[key]
+    except Exception:
+        key = None
     """Stem alone collided: song.mp3 and a different song.wav (or a re-upload
     of a fixed file) shared a folder and the first file played forever."""
     h = hashlib.sha256()
@@ -1447,7 +1461,11 @@ def local_sid(src):
     except Exception:
         pass
     stem = re.sub(r'[^A-Za-z0-9]+', '-', src.stem).strip('-')[:32] or "song"
-    return "local-%s-%s" % (stem, h.hexdigest()[:16])
+    sid = "local-%s-%s" % (stem, h.hexdigest()[:16])
+    if key:
+        if len(_local_sid_cache) > 256: _local_sid_cache.clear()
+        _local_sid_cache[key] = sid
+    return sid
 
 def _demucs_stamp(original):
     try:
@@ -1595,8 +1613,9 @@ def _process_song(job):
                 else:
                     meta_file.unlink(missing_ok=True)  # corrupt cache: regenerate
                     duration = 0
+            _probed = probed_duration_cached(original) if original is not None else 0
             if original is not None and duration and ffprobe_available() \
-                    and not duration_close(probed_duration_cached(original), duration):
+                    and _probed > 0 and not duration_close(_probed, duration):
                 # Cached by an older version from a truncated download: it
                 # passes valid_audio (>0s) but is far shorter than the song.
                 log("discarding truncated cached audio", original)
@@ -1608,7 +1627,7 @@ def _process_song(job):
                     log("warning: PO-token provider not responding on :4416 - YouTube may 403")
                 # --max-filesize 300M plus the mp3 conversion temp alongside.
                 require_disk(600, "the download")
-                base = ["yt-dlp"] if shutil.which("yt-dlp") else [sys.executable, "-m", "yt_dlp"]
+                base = _ytdlp_base()
                 # !is_live: a live stream otherwise downloads until the 600s
                 # timeout, three attempts in a row. Duration cap likewise.
                 match = "!is_live" + (" & duration <= %d" % MAX_DURATION_S if MAX_DURATION_S else "")
@@ -1689,9 +1708,10 @@ def _process_song(job):
         karaoke_note = ""
         if karaoke:
             instrumental = folder / "instrumental.wav"
+            _iprobed = probed_duration_cached(instrumental) if instrumental.exists() else 0
             if instrumental.exists() and (not valid_audio(instrumental)
-                    or (duration and ffprobe_available()
-                        and not duration_close(probed_duration_cached(instrumental), duration))):
+                    or (duration and ffprobe_available() and _iprobed > 0
+                        and not duration_close(_iprobed, duration))):
                 log("discarding invalid/truncated cached instrumental", sid)
                 _discard_audio(instrumental)
             if not instrumental.exists():
