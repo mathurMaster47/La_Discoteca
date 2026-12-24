@@ -1,5 +1,8 @@
 # La Discoteca server deps (server itself is stdlib-only; these enable features)
-yt-dlp
+# CPU-only torch for demucs on Chromebook/Pi: install torch from the CPU index
+# first (see README), otherwise pip pulls huge CUDA builds.
+yt-dlp[default,curl-cffi]
+bgutil-ytdlp-pot-provider
 demucs
 faster-whisper
 # optional, better Hindi transliteration:

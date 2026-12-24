@@ -1,244 +1,1128 @@
 <!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#050510">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ccircle cx='32' cy='32' r='30' fill='%23050510'/%3E%3Ccircle cx='32' cy='32' r='18' fill='%23ff2e88'/%3E%3Ccircle cx='32' cy='32' r='5' fill='%23050510'/%3E%3C/svg%3E">
 <title>La Discoteca</title>
 <style>
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 html,body{margin:0;min-height:100%}
 body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;color:#fff;
- background:#050510;padding:22px 18px 40px;overflow-x:hidden}
+ background:#050510;padding:22px 18px 40px;padding-bottom:calc(40px + env(safe-area-inset-bottom,0px));overflow-x:hidden}
 body:before{content:"";position:fixed;left:-30%;top:-25%;width:90vw;height:90vw;border-radius:50%;
- background:radial-gradient(circle,rgba(255,46,136,.34),transparent 65%);filter:blur(10px);pointer-events:none}
+ background:radial-gradient(circle,rgba(255,46,136,.34),transparent 65%);pointer-events:none}
 body:after{content:"";position:fixed;right:-35%;bottom:-30%;width:95vw;height:95vw;border-radius:50%;
- background:radial-gradient(circle,rgba(0,209,255,.26),transparent 65%);filter:blur(10px);pointer-events:none}
+ background:radial-gradient(circle,rgba(0,209,255,.26),transparent 65%);pointer-events:none}
 .wrap{position:relative;z-index:1;max-width:560px;margin:0 auto}
-h1{margin:10px 0 22px;text-align:center;font-size:34px;font-weight:800;letter-spacing:4px;
- background:linear-gradient(92deg,#ff2e88,#b44dff 48%,#00d1ff);-webkit-background-clip:text;background-clip:text;color:transparent;
- filter:drop-shadow(0 0 18px rgba(255,46,136,.45))}
+h1{animation:glow 5s ease-in-out infinite alternate;display:table;margin:10px auto 22px;text-align:center;text-indent:4px;white-space:nowrap;font-size:34px;font-weight:800;letter-spacing:4px;
+ color:#ff2e88;filter:drop-shadow(0 0 18px rgba(255,46,136,.45))}
+@supports ((-webkit-background-clip:text) or (background-clip:text)){
+ h1{background:linear-gradient(92deg,#ff2e88,#b44dff 48%,#00d1ff);
+  -webkit-background-clip:text;background-clip:text;color:transparent}}
 .card{background:rgba(18,18,36,.72);border:1px solid rgba(255,255,255,.09);border-radius:26px;
- padding:20px;margin-bottom:16px;backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);
+ padding:20px;margin-bottom:16px;backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);
  box-shadow:0 24px 60px rgba(0,0,0,.55),inset 0 1px 0 rgba(255,255,255,.07)}
-input[type=text]{width:100%;padding:16px 18px;border-radius:16px;border:1px solid rgba(255,255,255,.13);
+input[type=text],input[type=password]{width:100%;padding:16px 18px;border-radius:16px;border:1px solid rgba(255,255,255,.13);
  background:rgba(5,5,16,.75);color:#fff;font-size:16px;outline:none;transition:border-color .25s,box-shadow .25s}
-input[type=text]:focus{border-color:#ff2e88;box-shadow:0 0 0 3px rgba(255,46,136,.25),0 0 24px rgba(255,46,136,.25)}
-input[type=text]::placeholder{color:rgba(255,255,255,.38)}
-.row{display:flex;gap:12px;flex-wrap:wrap;align-items:center;margin-top:16px}
-button{padding:14px 22px;border:0;border-radius:999px;color:#fff;font-size:16px;font-weight:700;cursor:pointer;
+input[type=text]:focus,input[type=password]:focus{border-color:#ff2e88;box-shadow:0 0 0 3px rgba(255,46,136,.25),0 0 24px rgba(255,46,136,.25)}
+input[type=text]::placeholder,input[type=password]::placeholder{color:rgba(255,255,255,.38)}
+.row{display:flex;flex-wrap:wrap;align-items:center;margin-top:8px}
+.row>*{margin-top:8px;margin-right:12px}
+.row>*:last-child{margin-right:0}
+.lyrrow{justify-content:space-between}
+.lyrrow>*{margin-right:0}
+.lyrrow .lbl{min-width:0}
+.lyrrow .sbtn{padding:11px 12px}
+button{padding:14px 22px;border:0;border-radius:999px;color:#fff;font-size:16px;font-weight:700;cursor:pointer;white-space:nowrap;
  background:linear-gradient(92deg,#ff2e88,#b44dff);box-shadow:0 10px 30px rgba(255,46,136,.42);
  transition:transform .18s cubic-bezier(.22,1,.36,1),box-shadow .18s,opacity .18s}
 button:active{transform:scale(.95)}
 button.alt{background:rgba(255,255,255,.08);border:1px solid rgba(255,255,255,.13);box-shadow:none;font-weight:600}
-button:disabled{opacity:.45}
-.grow{flex:1}
+button:disabled{opacity:.45;cursor:default}
+button:disabled:active{transform:none}
+.grow{flex:1 1 0;min-width:0}
 /* toggle */
-.toggle{display:flex;align-items:center;gap:12px;font-size:16px;font-weight:600;cursor:pointer;user-select:none}
-.toggle input{display:none}
-.track{width:56px;height:32px;border-radius:999px;background:rgba(255,255,255,.14);position:relative;transition:background .3s;flex:none}
+.toggle{display:flex;align-items:center;font-size:16px;font-weight:600;cursor:pointer;user-select:none;padding:6px 0}
+.toggle input{position:absolute;opacity:0;width:1px;height:1px}
+.toggle input:focus-visible + .track{outline:2px solid #00d1ff;outline-offset:3px}
+.track{width:56px;height:32px;margin-right:12px;border-radius:999px;background:rgba(255,255,255,.14);position:relative;transition:background .3s;flex:none}
 .track:after{content:"";position:absolute;left:4px;top:4px;width:24px;height:24px;border-radius:50%;background:#fff;
  transition:transform .3s cubic-bezier(.22,1,.36,1)}
 .toggle input:checked + .track{background:linear-gradient(92deg,#ff2e88,#b44dff);box-shadow:0 0 18px rgba(255,46,136,.55)}
 .toggle input:checked + .track:after{transform:translateX(24px)}
 /* now playing */
-#song{font-size:22px;font-weight:800;line-height:1.3;min-height:29px}
-#artist{color:rgba(255,255,255,.55);font-size:15px;margin-top:3px;min-height:19px}
-#status{color:#ffd166;font-size:14px;margin-top:10px;min-height:18px}
-#status.err{color:#ff6b81}
-.controls{display:flex;align-items:center;justify-content:center;gap:22px;margin:20px 0 6px}
+#song{font-size:22px;font-weight:800;line-height:1.3;min-height:29px;overflow-wrap:break-word}
+#artist{color:rgba(255,255,255,.68);font-size:15px;margin-top:3px;min-height:19px;overflow-wrap:break-word}
+#status{display:none;color:#ffd166;font-size:16px;line-height:1.45;margin-top:12px;padding:14px 16px;
+ border-radius:16px;background:rgba(255,209,102,.10);border:1px solid rgba(255,209,102,.40);white-space:pre-line;word-break:break-word}
+#status.err{display:block;color:#ffb3c0;background:rgba(255,46,90,.13);border-color:rgba(255,107,129,.55)}
+#status.proc{display:block}
+#status.info{display:block;color:#bfe9ff;background:rgba(0,209,255,.10);border-color:rgba(0,209,255,.40)}
+.controls{display:flex;align-items:center;justify-content:center;margin:20px 0 6px}
+.controls>*+*{margin-left:22px}
 #playBtn{width:84px;height:84px;border-radius:50%;font-size:32px;padding:0;display:flex;align-items:center;justify-content:center;
  box-shadow:0 14px 44px rgba(255,46,136,.55),0 0 34px rgba(180,77,255,.4)}
 .round{width:54px;height:54px;border-radius:50%;padding:0;font-size:20px;display:flex;align-items:center;justify-content:center}
-input[type=range]{flex:1;-webkit-appearance:none;appearance:none;height:6px;border-radius:99px;outline:none;
+input[type=range]{flex:1;min-width:0;-webkit-appearance:none;appearance:none;height:6px;border-radius:99px;outline:none;
  background:linear-gradient(92deg,#ff2e88,#00d1ff);cursor:pointer}
 input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:24px;height:24px;border-radius:50%;background:#fff;
  box-shadow:0 2px 14px rgba(0,0,0,.6),0 0 14px rgba(255,46,136,.7);border:0}
 input[type=range]::-moz-range-thumb{width:24px;height:24px;border-radius:50%;background:#fff;border:0;
  box-shadow:0 2px 14px rgba(0,0,0,.6),0 0 14px rgba(255,46,136,.7)}
-.time{font-size:13px;color:rgba(255,255,255,.55);min-width:92px;text-align:right;font-variant-numeric:tabular-nums}
-.lbl{font-size:13px;color:rgba(255,255,255,.5);min-width:52px}
-#queue{margin-top:14px;font-size:14px;color:rgba(255,255,255,.65);line-height:1.7}
+.time{font-size:13px;color:rgba(255,255,255,.66);min-width:92px;text-align:right;font-variant-numeric:tabular-nums}
+.lbl{font-size:13px;color:rgba(255,255,255,.66);min-width:52px}
+#queue{margin-top:14px;font-size:15px;color:rgba(255,255,255,.75)}
 #queue b{color:#00d1ff}
-.filelbl{display:inline-block;padding:12px 18px;border-radius:999px;background:rgba(255,255,255,.08);
+.qrow{display:flex;align-items:center;padding:8px 0;border-top:1px solid rgba(255,255,255,.07)}
+.qtitle{flex:1;min-width:0;margin-right:10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.qremove{flex:none;padding:10px 13px;min-height:40px;font-size:14px;background:rgba(255,255,255,.08);
+ border:1px solid rgba(255,255,255,.16);box-shadow:none;font-weight:600}
+#clearQueue{margin-top:10px;padding:9px 16px;font-size:14px}
+.filelbl{display:inline-block;padding:13px 18px;border-radius:999px;background:rgba(255,255,255,.08);
  border:1px solid rgba(255,255,255,.13);font-weight:600;cursor:pointer;font-size:15px}
 .filelbl:active{transform:scale(.96)}
-input[type=file]{display:none}
+.filelbl.disabled{opacity:.45;pointer-events:none}
+input[type=file]{position:absolute;opacity:0;width:1px;height:1px}
+input[type=file]:focus-visible + .filelbl{outline:2px solid #00d1ff;outline-offset:3px}
 .spin{display:inline-block;width:14px;height:14px;border:2px solid rgba(255,209,102,.3);border-top-color:#ffd166;
  border-radius:50%;animation:sp 0.8s linear infinite;vertical-align:-2px;margin-right:8px}
 @keyframes sp{to{transform:rotate(360deg)}}
-#conn{font-size:14px;font-weight:700;padding:9px 14px;border-radius:999px;display:inline-block;
- background:rgba(255,209,102,.12);color:#ffd166;border:1px solid rgba(255,209,102,.4);margin-bottom:14px;word-break:break-all}
+@keyframes glow{from{filter:drop-shadow(0 0 10px rgba(255,46,136,.35))}to{filter:drop-shadow(0 0 26px rgba(0,209,255,.55))}}
+@keyframes drift{from{transform:translate(0,0) scale(1)}to{transform:translate(6vw,4vw) scale(1.15)}}
+body:before{animation:drift 14s ease-in-out infinite alternate}
+body:after{animation:drift 18s ease-in-out infinite alternate-reverse}
+#setupSteps{transition:opacity .4s}
+.card{transition:border-color .4s,box-shadow .4s}
+#song{text-shadow:0 0 22px rgba(180,77,255,.45)}
+body.connected #setupSteps{display:none}
+body.connected:not(.showSetup) #setupBox,body.connected:not(.showSetup) #setupSteps{display:none!important}
+#setupToggle{display:none;margin-bottom:14px;padding:8px 14px;font-size:13px}
+body.connected #setupToggle{display:inline-block}
+body.hidden:before,body.hidden:after{-webkit-animation-play-state:paused;animation-play-state:paused}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+#conn{font-size:14px;font-weight:700;padding:9px 14px;border-radius:999px;display:inline-block;vertical-align:top;
+ background:rgba(255,209,102,.12);color:#ffd166;border:1px solid rgba(255,209,102,.4);margin-bottom:14px;
+ max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #conn.ok{background:rgba(93,255,157,.12);color:#5dff9d;border-color:rgba(93,255,157,.45)}
 #conn.bad{background:rgba(255,107,129,.12);color:#ff6b81;border-color:rgba(255,107,129,.5)}
+#connDetail{display:none;font-size:15px;line-height:1.55;padding:14px 16px;border-radius:16px;margin-bottom:14px;
+ background:rgba(255,46,90,.10);border:1px solid rgba(255,107,129,.45);color:#ffe3e9;white-space:pre-line;word-break:break-word}
+#connDetail.warn{background:rgba(255,209,102,.10);border-color:rgba(255,209,102,.45);color:#fff3d6}
 #setupSteps{font-size:14px;line-height:1.6;color:rgba(255,255,255,.82);margin:14px 0 0;padding-left:20px}
 #setupSteps code{color:#00d1ff;word-break:break-all}
-.serverlbl{font-size:13px;color:rgba(255,255,255,.55);margin-bottom:8px}
-@media(max-width:420px){h1{font-size:28px;letter-spacing:3px}.card{padding:16px}button{padding:13px 17px}}
+.serverlbl{font-size:13px;color:rgba(255,255,255,.63);margin-bottom:8px}
+#pinRow{display:none;margin-top:16px;padding:16px;border-radius:16px;
+ background:rgba(255,209,102,.08);border:1px solid rgba(255,209,102,.45)}
+#pinRow .serverlbl{color:#ffd166;font-size:14px;font-weight:700}
+#pinMsg{font-size:14px;line-height:1.5;color:#ffe9b8;margin-top:10px;white-space:pre-line}
+input[type=range]:disabled{opacity:.35}
+button:focus,input:focus{outline:2px solid #00d1ff;outline-offset:2px}
+button:focus:not(:focus-visible),input:focus:not(:focus-visible){outline:none}
+.toggle input:focus + .track{outline:2px solid #00d1ff;outline-offset:3px}
+.toggle input:focus:not(:focus-visible) + .track{outline:none}
+input[type=file]:focus + .filelbl{outline:2px solid #00d1ff;outline-offset:3px}
+input[type=file]:focus:not(:focus-visible) + .filelbl{outline:none}
+.sect{display:flex;align-items:center;justify-content:space-between;font-size:13px;font-weight:800;letter-spacing:2px;color:#00d1ff;margin:4px 0 8px;text-transform:uppercase}
+.srow{display:flex;align-items:center;padding:11px 8px;margin:0 -8px;border-radius:14px;border-top:1px solid rgba(255,255,255,.07)}
+@media(hover:hover){.srow:hover,.qrow:hover{background:rgba(255,255,255,.045)}button:hover{filter:brightness(1.12)}button:disabled:hover{filter:none}}
+.smeta{flex:1;min-width:0;margin-right:10px}
+.stitle{font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.srow .sbtn+.sbtn{margin-left:10px}
+.ssub{font-size:13px;color:rgba(255,255,255,.62);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sbtn{flex:none;padding:11px 15px;min-width:44px;min-height:44px;font-size:15px;background:rgba(255,255,255,.08);
+ border:1px solid rgba(255,255,255,.16);box-shadow:none;font-weight:700}
+.sbtn.star{color:#ffd166;border-color:rgba(255,209,102,.5)}
+.sbtn:disabled{opacity:.4}
+.empty{color:rgba(255,255,255,.58);font-size:14px;padding:8px 0}
+#resultsCard{display:none}
+.offsetval{min-width:56px;text-align:center;font-weight:800;color:#ffd166;font-variant-numeric:tabular-nums}
+@media(max-width:420px){h1{font-size:28px;letter-spacing:3px;text-indent:3px}.card{padding:16px}button{padding:13px 12px;font-size:15px}
+ .controls>*+*{margin-left:14px}#playBtn{width:72px;height:72px}.time{min-width:78px;font-size:12px}
+ .row>*{margin-right:10px}.row>*:last-child{margin-right:0}.lyrrow>*{margin-right:0}
+ .lyrrow .lbl{font-size:12px}.lyrrow .sbtn{padding:10px 9px;min-width:40px;min-height:40px}
+ .offsetval{min-width:44px}}
 </style></head><body>
 <div class="wrap">
 <h1>LA DISCOTECA</h1>
 <div class="card">
-<div id="conn">Checking server…</div>
+<div id="conn" aria-live="polite">Checking server…</div>
+<div id="connDetail"></div>
+<button class="alt" id="setupToggle" onclick="document.body.classList.toggle('showSetup')">Server</button>
+<div id="setupBox">
 <div class="serverlbl">Server address</div>
-<input id="serverInput" type="text" placeholder="http://&lt;server-ip&gt;:8765" autocomplete="off" autocapitalize="off" spellcheck="false">
+<input id="serverInput" type="text" aria-label="Server address" placeholder="https://&lt;name&gt;.ts.net" autocomplete="off" autocapitalize="off" spellcheck="false">
 <div class="row"><button class="alt grow" onclick="saveServer()">Save &amp; test</button></div>
+</div>
+<div id="pinRow">
+<div class="serverlbl">Server PIN</div>
+<input id="pinInput" type="password" inputmode="numeric" aria-label="Server PIN" placeholder="Enter the PIN set on the server" autocomplete="off" autocapitalize="off" spellcheck="false">
+<div class="row"><button class="grow" onclick="savePin()">Save PIN</button></div>
+<div id="pinMsg"></div>
+</div>
 <ol id="setupSteps">
-<li>Start the server on the Chromebook / Pi: <code>python3 server.py</code> (port 8765).</li>
-<li>ChromeOS: Settings → Linux → Port forwarding — remove 8765, then re-add it and make sure it is on. An old forward can look on after a Linux restart and still refuse connections.</li>
-<li>Use the Chromebook Wi-Fi IP (ChromeOS Settings → Network → Wi-Fi). Do not use the address from <code>hostname -I</code> inside Linux — that is the container NAT address and no TV or tablet can reach it.</li>
-<li>Enter <code>http://&lt;that-ip&gt;:8765</code> above, or open this page with <code>?server=http://&lt;that-ip&gt;:8765</code>.</li>
-<li>Test in this browser first: <code>http://&lt;that-ip&gt;:8765/health</code> should show <code>"ok": true</code>. If that fails, fix the IP / forwarding first.</li>
-<li>If this https page cannot reach the http server (mixed content), use the controller the server itself serves instead: <code>http://&lt;that-ip&gt;:8765/</code></li>
+<li>Wake the Chromebook and make sure the server and Tailscale Funnel are running on it.</li>
+<li>Enter the https Funnel address above, e.g. <code>https://&lt;name&gt;.ts.net</code> — no port, no path after it. A LAN address like <code>http://&lt;server-ip&gt;:8080</code> may be blocked by this https page (mixed content).</li>
+<li>If the server has a PIN, you will be asked for it here. It is remembered on this device only.</li>
+<li>Test in this browser: open <code>&lt;server-address&gt;/health</code> — it should show <code>"ok": true</code>. If you see a web page or login screen instead, the Funnel is pointing at the wrong thing.</li>
+<li>LAN fallback: the controller the server itself serves, <code>http://&lt;server-ip&gt;:8080/</code> (add <code>?pin=YOURPIN</code> if a PIN is set). Use the Chromebook Wi-Fi IP, not the <code>hostname -I</code> address inside Linux, and re-add the ChromeOS Linux port forward if connections are refused after a restart.</li>
 </ol>
 </div>
 <div class="card">
-<input id="url" type="text" placeholder="Paste a link…" autocomplete="off" autocapitalize="off" spellcheck="false">
+<input id="url" type="text" aria-label="Search, or paste a link" placeholder="Search, or paste a link…" autocomplete="off" autocapitalize="off" spellcheck="false">
 <div class="row">
 <label class="toggle"><input id="karaoke" type="checkbox" checked><span class="track"></span>Karaoke</label>
 <span class="grow"></span>
-<label class="filelbl" for="file">＋ File</label>
-<input id="file" type="file" accept="audio/*">
+<input id="file" type="file" accept=".mp3,.m4a,.wav,.opus,.ogg,.flac,.webm">
+<label class="filelbl" id="fileLbl" for="file">＋ File</label>
 </div>
 <div class="row">
-<button class="grow" onclick="play(false)">▶&nbsp; Play</button>
-<button class="alt grow" onclick="play(true)">＋ Queue</button>
+<button class="grow" id="playMainBtn" onclick="play(false)">▶&nbsp; Play</button>
+<button class="alt grow" id="queueBtn" onclick="play(true)">＋ Queue</button>
+<button class="alt grow" id="searchBtn" onclick="doSearch()">Search</button>
 </div>
 </div>
+<div class="card" id="resultsCard"><div class="sect"><span>Results</span><button class="sbtn" onclick="hideResults()" aria-label="Close results">✕</button></div><div id="results"></div></div>
 <div class="card">
-<div id="song">—</div><div id="artist"></div><div id="status"></div>
+<div id="song">—</div><div id="artist"></div><div id="status" aria-live="polite"></div>
 <div class="controls">
-<button class="alt round" onclick="restart()" aria-label="Restart">↺</button>
-<button id="playBtn" onclick="togglePlay()" aria-label="Play or pause">▶</button>
-<button class="alt round" onclick="post('/next')" aria-label="Next">⏭</button>
+<button class="alt round" id="restartBtn" onclick="restart()" aria-label="Restart" disabled>↺</button>
+<button id="playBtn" onclick="togglePlay()" aria-label="Play or pause" disabled>▶</button>
+<button class="alt round" id="nextBtn" onclick="nextSong()" aria-label="Next" disabled>⏭</button>
 </div>
-<div class="row"><input id="seek" type="range" min="0" max="1000" value="0"><span id="time" class="time">0:00 / 0:00</span></div>
-<div class="row"><span class="lbl">Volume</span><input id="vol" type="range" min="0" max="100" value="80"></div>
+<div class="row"><input id="seek" type="range" min="0" max="1000" value="0" aria-label="Seek" disabled><span id="time" class="time">0:00 / 0:00</span></div>
+<div class="row"><span class="lbl">Volume</span><input id="vol" type="range" min="0" max="100" value="80" aria-label="Volume"><span id="volPct" class="offsetval">80%</span></div>
+<div class="row lyrrow"><span class="lbl">Lyrics</span>
+<button class="sbtn" onclick="nudgeOffset(-0.5)" aria-label="Lyrics later">−0.5s</button>
+<span id="offsetVal" class="offsetval">0.0s</span>
+<button class="sbtn" onclick="nudgeOffset(0.5)" aria-label="Lyrics earlier">+0.5s</button>
+<button class="sbtn" onclick="resetOffset()" aria-label="Reset lyrics timing" title="Reset lyrics timing">↺</button></div>
 <div id="queue"></div>
+</div>
+<div class="card" id="libraryCard">
+<div class="sect">★ Favourites</div><div id="favourites"><div class="empty">Nothing yet — tap ☆ on a song.</div></div>
+<div class="sect" style="margin-top:18px">Recent</div><div id="history"><div class="empty">Songs you play will show here.</div></div>
+<div class="row"><button class="alt" id="clearHistoryBtn" onclick="clearHistory()">Clear recent</button></div>
 </div>
 </div>
 <script>
-var state=null,seeking=false,volTimer=null;
-var SERVER='',healthOk=null;
+var state=null,seeking=false,volTimer=null,volActive=false;
+var SERVER='',PIN='',healthOk=null,pinRequired=false,pinValidated=false,pinBlocked=false;
+var healthBusy=false,pollBusy=false,playBusy=false,uploadBusy=false,removeBusy=false,controlBusy=false;
+var pollFails=0,queueRemoveSupported=true,lastQueueSig='',lastConnSig='',storageOk=true;
+var localMsg=null,lastPlayUrl='',clearArmedUntil=0,lastShownServer='',lastShownPin='';
+var pendingControl=null,desiredPlaying=null,pendingSeekPos=null,pendingSeekUntil=0;
+var pendingVolume=null,lastVolRetry=0,seekSeq=0,lastSongSig='__';
+var searchResults=[],library={history:[],favourites:[]},searchBusy=false,searchToken=0;
+var libraryBusy=false,lastLibraryAt=0,lastLibrarySig='',favBusy=false,offsetBusy=false;
+var clearHistoryArmedUntil=0;
+function el(id){return document.getElementById(id)}
+function esc(s){return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;')}
+function lsGet(k){try{return localStorage.getItem(k)}catch(e){storageOk=false;return null}}
+function lsSet(k,v){try{localStorage.setItem(k,v);return true}catch(e){storageOk=false;return false}}
+function lsDel(k){try{localStorage.removeItem(k)}catch(e){storageOk=false}}
 function normalizeServer(v){
-  v=String(v||'').replace(/\s+/g,'').replace(/\/+$/,'');
-  if(v&&v.indexOf('http://')!==0&&v.indexOf('https://')!==0)v='http://'+v;
+  v=String(v||'').replace(/^\s+|\s+$/g,'').replace(/^["']+|["']+$/g,'').replace(/\s+/g,'');
+  v=v.replace(/^(https?):\/\//i,function(m,sc){return sc.toLowerCase()+'://';});
+  v=v.replace(/[?#].*$/,'');
+  v=v.replace(/\/(health|state|controller\.html|index\.html)\/?$/i,'').replace(/\/+$/,'');
+  if(v&&v.indexOf('http://')!==0&&v.indexOf('https://')!==0){
+    v=(/\.ts\.net(:[0-9]+)?$/.test(v)?'https://':'http://')+v;
+  }
   return v;
+}
+function validServer(v){
+  var m=/^https?:\/\/(\[[0-9a-fA-F:]+\]|[A-Za-z0-9.\-]+)(:([0-9]+))?$/.exec(v||'');
+  if(!m)return false;
+  if(m[3]&&(+m[3]<1||+m[3]>65535))return false;
+  return true;
+}
+function serverHost(){
+  var m=/^https?:\/\/(\[[^\]]+\]|[^:\/]+)/.exec(SERVER||'');
+  return m?m[1].toLowerCase():'';
+}
+function isMixed(){
+  if(window.location.protocol!=='https:'||SERVER.indexOf('http://')!==0)return false;
+  var h=serverHost();
+  return h!=='localhost'&&h!=='127.0.0.1'&&h!=='[::1]';
 }
 function queryParam(name){
   var q=window.location.search.replace(/^\?/,'').split('&');
   for(var i=0;i<q.length;i++){
-    var p=q[i].split('=');
-    if(decodeURIComponent(p[0]||'')===name)return decodeURIComponent((p[1]||'').replace(/\+/g,' '));
+    var eq=q[i].indexOf('=');
+    var k=eq<0?q[i]:q[i].slice(0,eq), val=eq<0?'':q[i].slice(eq+1);
+    try{
+      if(decodeURIComponent(k)===name)return decodeURIComponent(val.replace(/\+/g,' '));
+    }catch(e){/* malformed % in URL: ignore that pair, never crash */}
   }
   return '';
 }
+function pinKey(){return 'ladiscoteca_pin:'+SERVER}
+function loadPin(){
+  PIN='';
+  if(!SERVER)return;
+  PIN=lsGet(pinKey())||'';
+}
+function storePin(){
+  if(!SERVER)return;
+  if(PIN){lsSet(pinKey(),PIN);}
+  else{lsDel(pinKey());}
+}
 (function resolveServer(){
   var fromUrl=normalizeServer(queryParam('server'));
-  if(fromUrl){
-    SERVER=fromUrl;
-    try{localStorage.setItem('ladiscoteca_server',SERVER);}catch(e){}
-    return;
+  if(fromUrl&&validServer(fromUrl)){SERVER=fromUrl;lsSet('ladiscoteca_server',SERVER);}
+  else{
+    SERVER=normalizeServer(lsGet('ladiscoteca_server')||'');
+    if(SERVER&&!validServer(SERVER))SERVER='';
   }
-  try{SERVER=normalizeServer(localStorage.getItem('ladiscoteca_server')||'');}catch(e){SERVER='';}
-  if(!SERVER&&(window.location.port==='8765'||(window.location.protocol==='http:'&&window.location.pathname==='/'))){
-    SERVER=window.location.protocol+'//'+window.location.host;
+  if((window.location.protocol==='http:'||window.location.protocol==='https:')&&
+     !/\.github\.io$/i.test(window.location.hostname)&&
+     (window.location.pathname==='/'||window.location.pathname==='/index.html'||
+      window.location.pathname==='/controller.html')){
+    /* Served by the server itself (LAN http or Funnel https): its own
+       origin IS the server, no setup needed. GitHub Pages is excluded:
+       there the server must be entered/stored as before. A ?server= in
+       the URL still wins (handled above). */
+    if(!fromUrl||!validServer(fromUrl))SERVER=window.location.protocol+'//'+window.location.host;
+  }
+  loadPin();
+  var pinFromUrl=queryParam('pin');
+  if(pinFromUrl){
+    PIN=pinFromUrl;storePin();
+    /* Take the PIN back out of the address bar so it is not left on screen. */
+    try{
+      var rest=window.location.search.replace(/^\?/,'').split('&').filter(function(p){
+        return p&&p.split('=')[0]!=='pin';
+      });
+      window.history.replaceState(null,'',window.location.pathname+(rest.length?'?'+rest.join('&'):''));
+    }catch(e){}
   }
 })();
-function setConn(cls,text){var c=el('conn');c.className=cls;c.textContent=text;}
-function mixedHint(){
-  return (window.location.protocol==='https:'&&SERVER.indexOf('http://')===0)
-    ?' This page is https and the server is http, so the browser may be blocking it (mixed content) — try the server\'s own controller at '+SERVER+'/ instead.':'';
+/* ---------- connection status + classified errors ---------- */
+function setConn(cls,text,detail,detailCls){
+  var sig=cls+'|'+text+'|'+(detail||'')+'|'+(detailCls||'');
+  if(sig===lastConnSig)return;
+  lastConnSig=sig;
+  var c=el('conn');c.className=cls;c.textContent=text;
+  var d=el('connDetail');
+  if(detail){d.style.display='block';d.className=detailCls||'';d.textContent=detail;}
+  else{d.style.display='none';d.textContent='';}
 }
+function mixedError(){
+  return {kind:'mixed',title:'Blocked: https page, http server (mixed content)',
+    fix:'This page is https but the server address is http, so the browser blocks it before it even tries.\n'+
+        'Fix: use the https Funnel address (https://<name>.ts.net), or open the controller the server itself serves at '+SERVER+'/ instead.'};
+}
+function unreachableError(){
+  return {kind:'unreachable',title:'Cannot reach the server at '+SERVER,
+    fix:'The browser cannot tell whether this is a wrong address (DNS), a refused connection, or a block — they all look the same from here. Check, in order:\n'+
+        '1. The address above is exactly right (no typos, https for the Funnel address).\n'+
+        '2. The Chromebook is awake, the server is running, and Tailscale Funnel is on.\n'+
+        '3. Open '+SERVER+'/health in a browser tab. If that fails too, fix that first — this page cannot work until it loads.'};
+}
+function timeoutError(ms){
+  return {kind:'timeout',title:'Server took too long to answer ('+Math.round(ms/1000)+'s)',
+    fix:'Something answered too slowly or not at all: the Chromebook may be asleep, the server or Funnel may be hung, or the Wi-Fi is weak.\n'+
+        'Fix: wake the Chromebook, wait a few seconds — this page retries by itself. If it keeps timing out, restart the server and Funnel on the Chromebook.'};
+}
+function httpError(status,data){
+  var serverMsg=(data&&(data.error||data.message))?String(data.error||data.message):'';
+  if(status===429)return {kind:'pin',status:status,serverError:serverMsg,
+    title:'Too many wrong PINs — wait a few minutes',
+    fix:'The server is pausing PIN guesses. Wait a few minutes, check the PIN, then enter it once.'};
+  if(status===401)return {kind:'pin',status:status,serverError:serverMsg,
+    title:serverMsg==='wrong pin'?'Wrong PIN':'PIN needed',
+    fix:serverMsg==='wrong pin'
+      ?'The server rejected that PIN. Check it and enter it again below.'
+      :'This server is PIN-protected. Enter the PIN below — it is remembered on this device.'};
+  if(status===404)return {kind:'http',status:status,serverError:serverMsg,
+    title:'Server answered, but not found (404)'+(serverMsg?': '+serverMsg:''),
+    fix:'Something is listening at that address, but it is not the La Discoteca server (or it is a very old version).\n'+
+        'Fix: check the address, and that the Funnel points at the port the server printed when it started.'};
+  if(status===502||status===503||status===504)return {kind:'http',status:status,serverError:serverMsg,
+    title:'Funnel is up, but the server behind it is not ('+status+')',
+    fix:'The Funnel answered, so the address and network are fine — the La Discoteca server itself is stopped, asleep, or on a different port.\n'+
+        'Fix: wake the Chromebook and (re)start the server, then check the Funnel points at the port it printed.'};
+  if(status>=500)return {kind:'http',status:status,serverError:serverMsg,
+    title:'Server error ('+status+')'+(serverMsg?': '+serverMsg:''),
+    fix:'The server itself hit an error. Fix: look at the server window on the Chromebook, restart the server if needed, then try again.'};
+  return {kind:'http',status:status,serverError:serverMsg,
+    title:'Server refused the request ('+status+')'+(serverMsg?': '+serverMsg:''),
+    fix:'Fix: check the link/address and try again. If it keeps happening, restart the server on the Chromebook.'};
+}
+function notJsonError(status,looksHtml){
+  if(looksHtml)return {kind:'html',status:status,title:'That address served a web page, not La Discoteca',
+    fix:'Something answered with a web page (a login screen, router page, or another service) instead of the La Discoteca server.\n'+
+        'Fix: check the address, and that the Funnel points at the La Discoteca server port. Open '+SERVER+'/health in a tab — it should show "ok": true, not a web page.'};
+  return {kind:'badjson',status:status,title:'Server answered with something unreadable',
+    fix:'The reply was not La Discoteca data, so that address is probably a different service.\n'+
+        'Fix: check the address and the Funnel target port, then open '+SERVER+'/health in a tab to confirm.'};
+}
+function apiFetch(path,opts,timeoutMs){
+  opts=opts||{};timeoutMs=timeoutMs||8000;
+  if(!SERVER)return Promise.reject({kind:'noserver',title:'No server set',
+    fix:'Enter the server address above first.'});
+  if(isMixed())return Promise.reject(mixedError());
+  var headers={},k;
+  if(opts.headers)for(k in opts.headers)headers[k]=opts.headers[k];
+  if(PIN)headers['X-Discoteca-Pin']=PIN;
+  var init={method:opts.method||'GET',headers:headers};
+  if(opts.body!==undefined)init.body=opts.body;
+  var timedOut=false,controller=null,timer=null;
+  if(typeof AbortController!=='undefined'){
+    try{controller=new AbortController();init.signal=controller.signal;}catch(e){controller=null;}
+  }
+  var fetchPromise;
+  try{fetchPromise=fetch(SERVER+path,init);}
+  catch(e){return Promise.reject(unreachableError());}
+  var reqServer=SERVER,reqPin=PIN;
+  var raced=new Promise(function(resolve,reject){
+    timer=setTimeout(function(){
+      timedOut=true;
+      if(controller){try{controller.abort();}catch(e){}}
+      reject(timeoutError(timeoutMs));
+    },timeoutMs);
+    /* Race the body read too: headers can arrive then the body hang (Funnel
+       drop / sleep), which would otherwise wedge pollBusy/healthBusy. */
+    fetchPromise.then(function(r){
+      r.text().then(function(text){resolve({r:r,text:text});},reject);
+    },reject);
+  });
+  return raced.then(function(o){
+    var r=o.r,text=o.text;
+    return Promise.resolve().then(function(){
+      clearTimeout(timer);
+      var ctype='';
+      try{ctype=r.headers.get('content-type')||'';}catch(e){}
+      var trimmed=String(text||'').replace(/^\s+/,'');
+      var looksHtml=ctype.indexOf('text/html')>=0||trimmed.charAt(0)==='<';
+      var data=null;
+      try{data=JSON.parse(text);}catch(e){data=null;}
+      if(r.status===401||r.status===429){
+        var pinErr=httpError(r.status,data);
+        if(SERVER===reqServer&&PIN===reqPin)handlePin401(pinErr);
+        throw pinErr;
+      }
+      if(!r.ok){
+        if(r.status<500&&data===null&&looksHtml)throw notJsonError(r.status,true);
+        throw httpError(r.status,data);
+      }
+      if(data===null)throw notJsonError(r.status,looksHtml);
+      return data;
+    });
+  },function(err){
+    clearTimeout(timer);
+    if(err&&err.kind)throw err;
+    if(timedOut||(err&&err.name==='AbortError'))throw timeoutError(timeoutMs);
+    throw unreachableError();
+  });
+}
+/* ---------- PIN UI ---------- */
+function refreshPinUI(msg){
+  var show=pinRequired||pinBlocked||!!PIN;
+  el('pinRow').style.display=show?'block':'none';
+  var pinInp=el('pinInput');
+  if(document.activeElement!==pinInp&&pinInp.value===lastShownPin){
+    pinInp.value=PIN;lastShownPin=PIN;
+  }
+  if(msg!==undefined)el('pinMsg').textContent=msg;
+}
+function handlePin401(err){
+  var wasBlocked=pinBlocked;
+  pinRequired=true;pinValidated=false;pinBlocked=true;
+  refreshPinUI(err.fix+(storageOk?'':'\nNote: this browser will not remember the PIN, so you may be asked again.'));
+  setConn('bad','● '+(err.serverError==='wrong pin'?'Wrong PIN':'PIN needed')+' — '+SERVER,err.fix);
+  el('setupSteps').style.display='none';
+  if(!wasBlocked){
+    /* Focus once when the problem first appears; never steal focus on every
+       retry while the user is typing. */
+    try{el('pinInput').focus();el('pinInput').select();}catch(e){}
+  }
+}
+function savePin(){
+  PIN=el('pinInput').value.replace(/^\s+|\s+$/g,'');
+  lastShownPin=PIN;
+  storePin();
+  pinBlocked=false;pinValidated=false;pollFails=0;
+  if(pinRequired&&!PIN){
+    refreshPinUI('That was empty — type the PIN the server was started with, then tap Save PIN.');
+    pinBlocked=true;
+    return;
+  }
+  refreshPinUI(PIN?'PIN saved on this device. Checking…':'PIN cleared. Checking…');
+  checkHealth();poll();
+}
+/* ---------- health ---------- */
 function checkHealth(){
-  el('serverInput').value=SERVER;
+  var srvInp=el('serverInput');
+  if(document.activeElement!==srvInp&&srvInp.value===lastShownServer){
+    srvInp.value=SERVER;lastShownServer=SERVER;
+  }
   if(!SERVER){
-    healthOk=null;
-    setConn('','No server set — enter the server address below');
+    healthOk=null;document.body.classList.remove('connected');
+    setConn('','No server set — enter the server address below',
+      'Enter the https Funnel address of the Chromebook server below, then tap Save & test.');
+    el('setupSteps').style.display='block';
+    refreshPinUI();
+    return;
+  }
+  if(isMixed()){
+    healthOk=false;document.body.classList.remove('connected');
+    var me=mixedError();
+    setConn('bad','● '+me.title,me.fix);
     el('setupSteps').style.display='block';
     return;
   }
-  fetch(SERVER+'/health').then(function(r){return r.json()}).then(function(d){
-    if(!d||!d.ok)throw new Error('bad health');
+  if(healthBusy)return;
+  healthBusy=true;
+  var snap=SERVER+'|'+PIN;
+  apiFetch('/health',{},6000).then(function(d){
+    healthBusy=false;
+    if(snap!==SERVER+'|'+PIN){checkHealth();return;} /* settings changed mid-flight */
+    if(!d||d.ok!==true){
+      healthOk=false;document.body.classList.remove('connected');
+      setConn('bad','● That is not a healthy La Discoteca server — '+SERVER,
+        'It answered, but did not say "ok": true.\nFix: check the address and Funnel target port; open '+SERVER+'/health in a tab to see what is really there.');
+      el('setupSteps').style.display='block';
+      return;
+    }
+    if(d.service&&d.service!=='la-discoteca'){
+      healthOk=false;document.body.classList.remove('connected');
+      setConn('bad','● Wrong service at that address — '+SERVER,
+        'Something else ("'+d.service+'") is answering there, not La Discoteca.\nFix: check the address and that the Funnel points at the La Discoteca server port.');
+      el('setupSteps').style.display='block';
+      return;
+    }
     healthOk=true;
-    setConn('ok','● Connected — '+SERVER);
-    el('setupSteps').style.display='none';
-  }).catch(function(){
-    healthOk=false;
-    setConn('bad','● Connection refused / blocked — '+SERVER+'.'+mixedHint());
+    var wasRequired=pinRequired;
+    pinRequired=!!d.pin_required;
+    if(!pinRequired&&pinBlocked){pinBlocked=false;poll();}
+    if(pinRequired&&!PIN){
+      pinBlocked=true;
+      var pe=httpError(401,{error:'pin required'});
+      setConn('bad','● PIN needed — '+SERVER,pe.fix);
+      el('setupSteps').style.display='none';
+      refreshPinUI(pe.fix);
+      if(!wasRequired){try{el('pinInput').focus();}catch(e){}}
+      return;
+    }
+    if(pinBlocked){refreshPinUI();return;}
+    var missing=[];
+    if(d.deps){
+      if(d.deps.yt_dlp===false)missing.push('yt-dlp (downloading)');
+      if(d.deps.ffmpeg===false)missing.push('ffmpeg (audio)');
+      if(d.deps.demucs===false)missing.push('Demucs (karaoke vocal strip)');
+      if(d.deps.faster_whisper===false&&d.deps.whisper===false)missing.push('Whisper (lyrics fallback)');
+    }
+    if(pinRequired&&PIN&&!pinValidated&&!pinBlocked){
+      setConn('','● Connected — checking PIN…');
+    }else if(missing.length){
+      setConn('ok','● Connected — '+SERVER,
+        'Connected, but the server is missing: '+missing.join(', ')+'.\nSongs may fail until that is installed on the Chromebook.','warn');
+    }else{
+      setConn('ok','● Connected — '+SERVER);
+    }
+    el('setupSteps').style.display='none';document.body.classList.add('connected');
+    refreshPinUI();
+  },function(err){
+    healthBusy=false;
+    if(snap!==SERVER+'|'+PIN){checkHealth();return;}
+    healthOk=false;document.body.classList.remove('connected');
+    if(err.kind==='pin'){return;} /* handlePin401 already showed it */
+    setConn('bad','● '+err.title,err.fix);
     el('setupSteps').style.display='block';
   });
 }
 function saveServer(){
   var v=normalizeServer(el('serverInput').value);
-  if(!v){setConn('','No server set — enter the server address below');return;}
-  SERVER=v;healthOk=null;
-  try{localStorage.setItem('ladiscoteca_server',SERVER);}catch(e){}
+  if(!v){
+    setConn('','No server set — enter the server address below',
+      'Type the https Funnel address, e.g. https://<name>.ts.net, then tap Save & test.');
+    el('setupSteps').style.display='block';
+    return;
+  }
+  if(!validServer(v)){
+    setConn('bad','● That address does not look right: '+v,
+      'Use just the address with no path after it, e.g. https://<name>.ts.net or http://<server-ip>:8080.\n'+
+      'Do not paste a YouTube link or the /health page address here.');
+    el('setupSteps').style.display='block';
+    return;
+  }
+  var changed=v!==SERVER;
+  SERVER=v;healthOk=null;pinValidated=false;pinBlocked=false;pollFails=0;
+  if(changed){
+    state=null;searchResults=[];library={history:[],favourites:[]};
+    pinRequired=false;queueRemoveSupported=true;lastQueueSig='';lastLibrarySig='';
+    lastSongSig='__';desiredPlaying=null;pendingControl=null;
+    el('libraryCard').style.display='';
+    document.body.classList.remove('connected');
+  }
+  lsSet('ladiscoteca_server',SERVER);
+  if(changed)loadPin();
+  el('serverInput').value=SERVER;lastShownServer=SERVER;
+  refreshPinUI('');
   checkHealth();poll();
 }
-function el(id){return document.getElementById(id)}
-function post(p,body){
-  if(!SERVER){setErr('No server set — enter the server address above');return Promise.resolve();}
-  return fetch(SERVER+p,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})})
- .then(function(r){return r.json()}).then(show).catch(function(){setErr('Connection lost')})}
-function setErr(t){var s=el('status');s.className='err';s.textContent=t}
+/* ---------- status messages ---------- */
+var localMsgTimer=null;
+function setLocalMsg(text,cls,ms){
+  localMsg={text:text,cls:cls||'err',until:Date.now()+(ms||10000)};
+  if(localMsgTimer)clearTimeout(localMsgTimer);
+  /* Expire on time even if no poll/state change re-renders meanwhile. */
+  localMsgTimer=setTimeout(function(){
+    localMsgTimer=null;
+    if(localMsg&&Date.now()>=localMsg.until){localMsg=null;lastStatusSig='__';renderStatus();}
+  },(ms||10000)+50);
+  renderStatus();
+}
+var lastStatusSig='__';
+function renderStatus(){
+  var st=el('status'),s=state;
+  var sig=(s?s.status:'')+'|'+(s?s.message:'')+'|'+((localMsg&&Date.now()<localMsg.until)?localMsg.text+localMsg.cls:'');
+  if(sig===lastStatusSig)return;
+  lastStatusSig=sig;
+  if(s&&s.status==='error'){
+    st.className='err';
+    st.textContent=(s.message||'Something went wrong')+
+      '\nTry: check the link is a public video that plays in a browser, then press Play again. If every song fails, restart the server on the Chromebook.';
+    return;
+  }
+  if(s&&s.status==='processing'){
+    st.className='proc';
+    st.innerHTML='<span class="spin"></span>'+esc(s.message||'Preparing…')+
+      '<br><span style="font-size:14px;opacity:.8">Working on the Chromebook — this can take a few minutes. The TV starts by itself; you can queue more songs meanwhile.</span>';
+    return;
+  }
+  if(localMsg&&Date.now()<localMsg.until){
+    st.className=localMsg.cls;
+    st.textContent=localMsg.text;
+    return;
+  }
+  localMsg=null;
+  st.className='';st.textContent='';
+}
+function errText(err){
+  return err.title+(err.fix?'\n'+err.fix:'');
+}
+/* ---------- actions ---------- */
+function post(path,body,opts){
+  opts=opts||{};
+  if(!SERVER){setLocalMsg('No server set — enter the server address above first.');return Promise.resolve(null);}
+  if(pinBlocked&&!opts.allowWhenPinBlocked){
+    setLocalMsg('Enter the server PIN above first, then try again.');
+    refreshPinUI();
+    return Promise.resolve(null);
+  }
+  var snap=SERVER+'|'+PIN;
+  return apiFetch(path,{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify(body||{})},opts.timeoutMs||15000)
+  .then(function(d){
+    if(snap!==SERVER+'|'+PIN)return null; /* server changed mid-flight */
+    pinValidated=true;
+    if(d&&typeof d==='object'&&('status' in d||'queue' in d||'song' in d))show(d);
+    return d;
+  },function(err){
+    if(snap!==SERVER+'|'+PIN)return null;
+    if(opts.onError){opts.onError(err);return null;}
+    if(err.kind!=='pin')setLocalMsg(errText(err));
+    return null;
+  });
+}
+function setPlayBusy(busy,label){
+  playBusy=busy;
+  el('playMainBtn').disabled=busy||uploadBusy||searchBusy;
+  el('queueBtn').disabled=busy||uploadBusy||searchBusy;
+  el('searchBtn').disabled=busy||uploadBusy||searchBusy;
+  el('playMainBtn').innerHTML=busy?esc(label||'Sending…'):'▶&nbsp; Play';
+}
+function looksLikeLink(v){
+  return /^https?:\/\//i.test(v)||/(^|\.)youtube\.com\//i.test(v)||/youtu\.be\//i.test(v);
+}
+function isPlaylistLink(v){
+  if(!looksLikeLink(v))return false;
+  var hasList=/[?&]list=[A-Za-z0-9_-]{10,64}/.test(v);
+  var hasVideo=/[?&]v=[A-Za-z0-9_-]{11}/.test(v)||/youtu\.be\/[A-Za-z0-9_-]{11}/.test(v);
+  return hasList&&!hasVideo;
+}
 function play(queue){
-  var url=el('url').value.trim();
-  if(!url){el('url').focus();return}
-  post(queue?'/queue':'/play',{url:url,karaoke:el('karaoke').checked});
-  if(queue)el('url').value='';
+  if(playBusy||uploadBusy||searchBusy)return; /* double-tap guard */
+  var url=el('url').value.replace(/^\s+|\s+$/g,'');
+  if(!url){
+    setLocalMsg('Search for a song or paste a link first, then press '+(queue?'Queue.':'Play.'),'info',5000);
+    el('url').focus();
+    return;
+  }
+  if(!looksLikeLink(url)){doSearch();return;}
+  if(isPlaylistLink(url)){expandPlaylist(url,queue);return;}
+  if(!queue&&state&&state.status==='processing'&&url===lastPlayUrl){
+    setLocalMsg('Already preparing that link — give it a few minutes, or paste a different link to replace it.','info',6000);
+    return;
+  }
+  setPlayBusy(true,queue?'Queueing…':'Sending…');
+  if(!queue)lastPlayUrl=url;
+  post(queue?'/queue':'/play',{url:url,karaoke:el('karaoke').checked},{onError:function(err){
+    if(err.kind==='timeout'||err.kind==='unreachable'){
+      setLocalMsg('Sending '+(queue?'to the queue':'the song')+' did not get an answer — it may still have arrived.\n'+
+        'Wait a few seconds and watch the status/queue below before pressing again, or you may start it twice.');
+    }else{
+      if(!queue&&(err.kind==='pin'||(err.status&&err.status<500)))lastPlayUrl='';
+      if(err.kind!=='pin')setLocalMsg(errText(err));
+    }
+  }}).then(function(d){
+    setPlayBusy(false);
+    if(d){
+      if(queue){
+        el('url').value='';
+        setLocalMsg('Queued. It will play after the current song.','info',4000);
+      }else{
+        lastPlayUrl=url;
+      }
+    }
+    /* On failure the link stays in the box so it can be fixed and retried. */
+  });
 }
 el('url').addEventListener('keydown',function(e){if(e.key==='Enter')play(false)});
+el('pinInput').addEventListener('keydown',function(e){if(e.key==='Enter')savePin()});
 el('file').addEventListener('change',function(){
-  var f=el('file').files[0]; if(!f)return;
-  el('status').className='';el('status').innerHTML='<span class="spin"></span>Preparing…';
-  if(!SERVER){setErr('No server set — enter the server address above');return}
-  fetch(SERVER+'/upload',{method:'POST',headers:{'X-Filename':encodeURIComponent(f.name)},body:f})
-   .then(function(r){return r.json()}).then(function(d){
-     if(d.error){setErr(d.error);return}
-     post('/play',{local_file:d.local_file,title:f.name.replace(/\.[^.]+$/,''),karaoke:el('karaoke').checked});
-   }).catch(function(){setErr('Upload failed')});
-  el('file').value='';
+  var f=el('file').files&&el('file').files[0];
+  el('file').value=''; /* reset now so the same file can be picked again after an error */
+  if(!f||uploadBusy||playBusy)return;
+  if(!SERVER){setLocalMsg('No server set — enter the server address above first.');return;}
+  if(pinBlocked){setLocalMsg('Enter the server PIN above first, then pick the file again.');return;}
+  var ext=(f.name.split('.').pop()||'').toLowerCase();
+  if(['mp3','m4a','wav','opus','ogg','flac','webm'].indexOf(ext)<0){
+    setLocalMsg('"'+f.name+'" is not an audio file the server accepts.\nUse .mp3, .m4a, .wav, .opus, .ogg, .flac or .webm.');
+    return;
+  }
+  if(f.size>200*1024*1024){
+    setLocalMsg('"'+f.name+'" is too big ('+Math.round(f.size/1048576)+' MB; limit 200 MB).\nUse a smaller file.');
+    return;
+  }
+  uploadBusy=true;
+  el('fileLbl').className='filelbl disabled';
+  setPlayBusy(false);
+  setLocalMsg('Uploading "'+f.name+'" ('+Math.max(1,Math.round(f.size/1048576))+' MB) — keep this page open…','proc',180000);
+  var snap=SERVER+'|'+PIN;
+  apiFetch('/upload',{method:'POST',headers:{'X-Filename':encodeURIComponent(f.name)},body:f},180000)
+  .then(function(d){
+    uploadBusy=false;
+    el('fileLbl').className='filelbl';
+    setPlayBusy(false);
+    if(snap!==SERVER+'|'+PIN){
+      /* Uploaded to the old server; never play its path on the new one. */
+      setLocalMsg('Server changed during the upload, so "'+f.name+'" was not played. Pick the file again to send it to the new server.','info',8000);
+      return;
+    }
+    if(!d||!d.local_file){
+      setLocalMsg('Upload finished but the server did not say where it put the file.\nTry picking the file again; if it repeats, restart the server.');
+      return;
+    }
+    localMsg=null;
+    setPlayBusy(true,'Sending…');
+    post('/play',{local_file:d.local_file,title:f.name.replace(/\.[^.]+$/,''),karaoke:el('karaoke').checked})
+    .then(function(){setPlayBusy(false);});
+  },function(err){
+    uploadBusy=false;
+    el('fileLbl').className='filelbl';
+    setPlayBusy(false);
+    if(snap!==SERVER+'|'+PIN)return; /* failure was on the old server */
+    if(err.kind==='timeout'){
+      setLocalMsg('Upload timed out — the file may be too big for this connection.\nTry again on the same Wi-Fi as the Chromebook, or use a smaller file.');
+    }else if(err.kind!=='pin'){
+      setLocalMsg('Upload failed: '+errText(err));
+    }
+  });
 });
-function togglePlay(){
-  if(!state||!state.song)return;
-  post(state.playing?'/pause':'/resume');
+function control(path,body,retried){
+  if(controlBusy){
+    /* Latest intent wins instead of dropping the tap (pause-then-resume,
+       seek while a pause is in flight). */
+    if(pendingControl)pendingControl.resolve(null);
+    return new Promise(function(res){
+      pendingControl={path:path,body:body,resolve:res};
+    });
+  }
+  controlBusy=true;
+  var mySeek=seekSeq;
+  return post(path,body,{quiet:true,onError:function(err){
+    var idempotent=(path==='/pause'||path==='/resume'||path==='/seek');
+    var stillWanted=(path==='/seek')?(mySeek===seekSeq)
+      :(desiredPlaying===(path==='/resume'));
+    if(idempotent&&!retried&&stillWanted&&
+       (err.kind==='timeout'||err.kind==='unreachable')){
+      /* Funnel drop: these are safe to send once more. /next is not. */
+      setTimeout(function(){
+        var still=(path==='/seek')?(mySeek===seekSeq)
+          :(desiredPlaying===(path==='/resume'));
+        if(still)control(path,body,true);
+      },1500);
+      return;
+    }
+    if(path==='/pause'||path==='/resume'){
+      desiredPlaying=null;
+      if(state)el('playBtn').textContent=state.playing?'❚❚':'▶';
+    }
+    if(path==='/seek')pendingSeekPos=null;
+    if(err.kind!=='pin')setLocalMsg(errText(err));
+  }}).then(function(d){
+    controlBusy=false;
+    if(pendingControl){
+      var p=pendingControl;pendingControl=null;
+      control(p.path,p.body).then(p.resolve);
+    }
+    return d;
+  });
 }
-function restart(){post('/seek',{position:0});if(state&&!state.playing)post('/resume')}
+/* ---------- search / playlist / library ---------- */
+function songRow(s,src,i){
+  var sub=[s.artist||'',s.duration?fmt(s.duration):''].filter(function(x){return x}).join(' · ');
+  return '<div class="srow"><div class="smeta"><div class="stitle" title="'+esc(s.title||'')+'">'+esc(s.title||s.id)+'</div>'+
+    (sub?'<div class="ssub">'+esc(sub)+'</div>':'')+'</div>'+
+    '<button class="sbtn" onclick="playListed(\''+src+'\','+i+',false)" aria-label="Play">▶</button>'+
+    '<button class="sbtn" onclick="playListed(\''+src+'\','+i+',true)" aria-label="Queue">＋</button>'+
+    '<button class="sbtn'+(s.favourite?' star':'')+'" onclick="toggleFav(\''+src+'\','+i+')" aria-label="Favourite">'+(s.favourite?'★':'☆')+'</button></div>';
+}
+function listed(src){return src==='results'?searchResults:(src==='favourites'?library.favourites:library.history);}
+function renderList(id,items,src,emptyText){
+  el(id).innerHTML=items.length?items.map(function(s,i){return songRow(s,src,i)}).join('')
+    :'<div class="empty">'+esc(emptyText)+'</div>';
+}
+function renderLibrary(){
+  var sig=JSON.stringify(library);
+  if(sig===lastLibrarySig)return;
+  lastLibrarySig=sig;
+  renderList('favourites',library.favourites||[],'favourites','Nothing yet — tap ☆ on a song.');
+  renderList('history',library.history||[],'history','Songs you play will show here.');
+  el('clearHistoryBtn').style.display=(library.history||[]).length?'':'none';
+}
+function fetchLibrary(){
+  if(!SERVER||pinBlocked||libraryBusy)return;
+  libraryBusy=true;lastLibraryAt=Date.now();
+  var snap=SERVER+'|'+PIN;
+  apiFetch('/library',{},6000).then(function(d){
+    libraryBusy=false;
+    if(snap!==SERVER+'|'+PIN)return; /* settings changed mid-flight */
+    if(d&&Array.isArray(d.history)&&Array.isArray(d.favourites)){library=d;renderLibrary();}
+  },function(err){
+    libraryBusy=false;
+    if(snap!==SERVER+'|'+PIN)return;
+    /* Old server without /library: hide the card instead of erroring forever. */
+    if(err.status===404)el('libraryCard').style.display='none';
+  });
+}
+function doSearch(){
+  if(searchBusy||playBusy||uploadBusy)return;
+  var q=el('url').value.replace(/^\s+|\s+$/g,'');
+  if(looksLikeLink(q)){play(false);return;}
+  if(q.length<1){setLocalMsg('Type a song or artist to search for.','info',5000);el('url').focus();return;}
+  if(!SERVER){setLocalMsg('No server set — enter the server address above first.');return;}
+  if(pinBlocked){setLocalMsg('Enter the server PIN above first, then search again.');return;}
+  searchBusy=true;setPlayBusy(false);
+  el('searchBtn').textContent='Searching…';
+  var token=++searchToken,snap=SERVER+'|'+PIN;
+  apiFetch('/search?q='+encodeURIComponent(q)+'&limit=8',{},60000).then(function(d){
+    searchBusy=false;el('searchBtn').textContent='Search';setPlayBusy(false);
+    if(token!==searchToken||snap!==SERVER+'|'+PIN)return; /* stale search */
+    searchResults=(d&&Array.isArray(d.results))?d.results:[];
+    el('resultsCard').style.display='block';
+    renderList('results',searchResults,'results','No songs found.');
+    try{el('resultsCard').scrollIntoView({behavior:'smooth',block:'nearest'});}catch(e){}
+    if(searchResults.length)setLocalMsg('Tap ▶ to play, ＋ to queue, ☆ to favourite.','info',5000);
+  },function(err){
+    searchBusy=false;el('searchBtn').textContent='Search';setPlayBusy(false);
+    if(token!==searchToken||snap!==SERVER+'|'+PIN)return;
+    if(err.kind!=='pin')setLocalMsg('Search failed: '+errText(err));
+  });
+}
+function hideResults(){el('resultsCard').style.display='none';}
+function expandPlaylist(url,queue){
+  setPlayBusy(true,'Expanding…');
+  post('/playlist',{url:url,karaoke:el('karaoke').checked,play_first:!queue},
+    {timeoutMs:90000,onError:function(err){
+      if(err.kind==='timeout'||err.kind==='unreachable'){
+        setLocalMsg('Expanding the playlist did not get an answer — some songs may still have been added.\nWatch the queue below before pressing again.');
+      }else if(err.kind!=='pin')setLocalMsg(errText(err));
+    }}).then(function(d){
+      setPlayBusy(false);
+      if(d){
+        el('url').value='';
+        setLocalMsg(d.message||'Playlist added.','info',6000);
+        fetchLibrary();
+      }
+    });
+}
+function playListed(src,i,queue){
+  var s=listed(src)[i];
+  if(!s||playBusy||uploadBusy||searchBusy)return;
+  setPlayBusy(true,queue?'Queueing…':'Sending…');
+  post(queue?'/queue':'/play',{url:s.url,karaoke:el('karaoke').checked,title:s.title})
+  .then(function(d){
+    setPlayBusy(false);
+    if(d){
+      setLocalMsg(queue?'Queued: '+(s.title||'Song'):'Playing: '+(s.title||'Song'),'info',4000);
+      setTimeout(fetchLibrary,1500);
+    }
+  });
+}
+function toggleFav(src,i){
+  var s=listed(src)[i];
+  if(!s||favBusy)return;
+  favBusy=true;
+  post('/favourite',{id:s.id,url:s.url,title:s.title,artist:s.artist||'',
+    duration:s.duration||0,karaoke:el('karaoke').checked,favourite:!s.favourite})
+  .then(function(d){
+    favBusy=false;
+    if(d){
+      s.favourite=!s.favourite;
+      lastLibrarySig='';renderLibrary();
+      if(src==='results')renderList('results',searchResults,'results','No songs found.');
+      fetchLibrary();
+    }
+  });
+}
+function clearHistory(){
+  if(Date.now()>clearHistoryArmedUntil){
+    clearHistoryArmedUntil=Date.now()+3000;
+    el('clearHistoryBtn').textContent='Tap again to clear recent';
+    setTimeout(function(){el('clearHistoryBtn').textContent='Clear recent';},3100);
+    return;
+  }
+  clearHistoryArmedUntil=0;
+  el('clearHistoryBtn').textContent='Clear recent';
+  post('/history-clear',{}).then(function(d){if(d)fetchLibrary();});
+}
+function showOffset(v){
+  el('offsetVal').textContent=(v>0?'+':'')+(Math.round(v*10)/10).toFixed(1)+'s';
+}
+var pendingOffsetDelta=0,pendingOffsetReset=false;
+function sendOffset(){
+  if(offsetBusy)return;
+  var body=pendingOffsetReset?{reset:true}:{delta:pendingOffsetDelta};
+  pendingOffsetDelta=0;pendingOffsetReset=false;
+  offsetBusy=true;
+  post('/lyrics-offset',body).then(function(d){
+    offsetBusy=false;
+    if(d&&typeof d.lyrics_offset==='number')showOffset(d.lyrics_offset);
+    if(pendingOffsetReset||pendingOffsetDelta)sendOffset(); /* taps during flight */
+  });
+}
+function nudgeOffset(delta){pendingOffsetDelta+=delta;sendOffset();}
+function resetOffset(){pendingOffsetReset=true;pendingOffsetDelta=0;sendOffset();}
+function togglePlay(){
+  if(!state||!state.song){
+    setLocalMsg('Nothing is playing yet — paste a link and press Play.','info',5000);
+    return;
+  }
+  var base=(desiredPlaying!==null)?desiredPlaying:!!state.playing;
+  desiredPlaying=!base;
+  el('playBtn').textContent=desiredPlaying?'❚❚':'▶'; /* optimistic, no snap-back */
+  control(desiredPlaying?'/resume':'/pause');
+}
+function nextSong(){desiredPlaying=null;pendingSeekPos=null;control('/next');}
+function restart(){
+  pendingSeekPos=0;pendingSeekUntil=Date.now()+4000;seekSeq++;
+  control('/seek',{position:0}).then(function(d){
+    if(d&&state&&!state.playing){desiredPlaying=true;control('/resume');}
+  });
+}
+function removeQueued(qid,index){
+  if(removeBusy)return;
+  removeBusy=true;
+  lastQueueSig='';renderQueue();
+  post('/queue-remove',{qid:qid,index:index},{onError:function(err){
+    if(err.status===404){
+      queueRemoveSupported=false;
+      setLocalMsg('This server version cannot remove queued songs yet.\nUpdate and restart the server on the Chromebook; the song stays queued until then.');
+    }else if(err.kind!=='pin'){
+      setLocalMsg('Could not remove that song: '+errText(err));
+    }
+  }}).then(function(){
+    removeBusy=false;
+    lastQueueSig='';renderQueue();
+    poll();
+  });
+}
+function clearQueue(){
+  if(removeBusy)return;
+  if(Date.now()>clearArmedUntil){
+    clearArmedUntil=Date.now()+3000;
+    lastQueueSig='';renderQueue();
+    setTimeout(function(){lastQueueSig='';renderQueue();},3100);
+    return;
+  }
+  clearArmedUntil=0;
+  removeBusy=true;
+  post('/queue-clear',{},{onError:function(err){
+    if(err.status===404){
+      queueRemoveSupported=false;
+      setLocalMsg('This server version cannot clear the queue yet.\nUpdate and restart the server on the Chromebook.');
+    }else if(err.kind!=='pin'){
+      setLocalMsg('Could not clear the queue: '+errText(err));
+    }
+  }}).then(function(){
+    removeBusy=false;
+    lastQueueSig='';renderQueue();
+    poll();
+  });
+}
 var seekEl=el('seek');
 seekEl.addEventListener('pointerdown',function(){seeking=true});
+seekEl.addEventListener('touchstart',function(){seeking=true});
 seekEl.addEventListener('input',function(){
-  var dur=duration(); if(dur)el('time').textContent=fmt(dur*seekEl.value/1000)+' / '+fmt(dur);
+  seeking=true;paintRange(seekEl,seekEl.value/10);
+  var dur=duration();if(dur)el('time').textContent=fmt(dur*seekEl.value/1000)+' / '+fmt(dur);
 });
+seekEl.addEventListener('blur',function(){seeking=false});
 seekEl.addEventListener('change',function(){
-  var dur=duration(); seeking=false;
-  if(dur)post('/seek',{position:dur*seekEl.value/1000});
+  var dur=duration();seeking=false;
+  if(dur){
+    pendingSeekPos=dur*seekEl.value/1000;
+    pendingSeekUntil=Date.now()+4000;seekSeq++;
+    control('/seek',{position:pendingSeekPos});
+  }
 });
+el('vol').addEventListener('pointerdown',function(){volActive=true});
+el('vol').addEventListener('touchstart',function(){volActive=true});
+window.addEventListener('pointerup',function(){volActive=false;seeking=false});window.addEventListener('pointercancel',function(){volActive=false;seeking=false});window.addEventListener('touchcancel',function(){volActive=false;seeking=false});
+el('vol').addEventListener('touchend',function(){volActive=false});
+var volBusy=false,volQueued=null,volPendingSince=0;
+function sendVolume(v){
+  if(volBusy){volQueued=v;return;}
+  volBusy=true;volPendingSince=Date.now();
+  post('/volume',{volume:v},{onError:function(){/* kept in pendingVolume */}})
+  .then(function(d){
+    volBusy=false;
+    if(d&&pendingVolume===v)pendingVolume=null;
+    if(volQueued!==null&&volQueued!==v){var q=volQueued;volQueued=null;sendVolume(q);}
+    else volQueued=null;
+  });
+}
 el('vol').addEventListener('input',function(){
   var v=el('vol').value/100;
-  clearTimeout(volTimer); volTimer=setTimeout(function(){post('/volume',{volume:v})},120);
+  paintRange(el('vol'),el('vol').value);
+  el('volPct').textContent=el('vol').value+'%';
+  lsSet('ladiscoteca_volume',String(v)); /* this device remembers too */
+  pendingVolume=v;
+  clearTimeout(volTimer);
+  volTimer=setTimeout(function(){sendVolume(v);},150);
 });
-function duration(){return (state&&state.tv&&state.tv.duration)||(state&&state.song&&state.song.duration)||0}
-function fmt(s){s=Math.max(0,Math.floor(s||0));return Math.floor(s/60)+':'+('0'+s%60).slice(-2)}
-function esc(s){return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;')}
-function show(s){
-  if(!s||s.error)return;
-  state=s;
-  el('song').textContent=s.song?s.song.title:'—';
-  el('artist').textContent=s.song?(s.song.artist||''):'';
-  var st=el('status');
-  if(s.status==='error'){st.className='err';st.textContent=s.message||'Something went wrong'}
-  else if(s.status==='processing'){st.className='';st.innerHTML='<span class="spin"></span>'+esc(s.message||'Preparing…')}
-  else{st.className='';st.textContent=''}
-  el('playBtn').textContent=s.playing?'❚❚':'▶';
-  var dur=duration();
-  if(!seeking){
-    el('time').textContent=fmt(s.position)+' / '+fmt(dur);
-    if(dur)seekEl.value=Math.min(1000,s.position/dur*1000);
-  }
-  if(document.activeElement!==el('vol'))el('vol').value=Math.round((s.volume||0)*100);
-  var q=s.queue||[];
-  el('queue').innerHTML=q.length?('<b>Up next</b><br>'+q.map(function(j,i){
-    return (i+1)+'. '+esc(j.title||j.url||'Song')}).join('<br>')):'';
+function paintRange(input,pct){
+  pct=Math.max(0,Math.min(100,pct||0));
+  input.style.background='linear-gradient(92deg,#ff2e88 0%,#b44dff '+pct+'%,rgba(255,255,255,.14) '+pct+'%)';
 }
-function poll(){if(!SERVER)return;fetch(SERVER+'/state').then(function(r){return r.json()}).then(show).catch(function(){})}
+function duration(){
+  var d=(state&&state.tv&&state.tv.duration)||(state&&state.song&&state.song.duration)||0;
+  return (typeof d==='number'&&isFinite(d)&&d>0)?d:0;
+}
+function fmt(s){
+  s=(typeof s==='number'&&isFinite(s))?Math.max(0,Math.floor(s)):0;
+  return Math.floor(s/60)+':'+('0'+s%60).slice(-2);
+}
+function renderQueue(){
+  var q=(state&&Array.isArray(state.queue))?state.queue:[];
+  var sig=JSON.stringify(q)+'|'+queueRemoveSupported+'|'+removeBusy+'|'+(Date.now()<clearArmedUntil);
+  if(sig===lastQueueSig)return;
+  lastQueueSig=sig;
+  if(!q.length){el('queue').innerHTML='';return;}
+  var html='<b>Up next</b>';
+  for(var i=0;i<q.length;i++){
+    var j=q[i]||{};
+    html+='<div class="qrow"><span class="qtitle" title="'+esc(j.title||j.url||j.local_file||'Song')+'">'+(i+1)+'. '+esc(j.title||j.url||j.local_file||'Song')+'</span>';
+    if(queueRemoveSupported){
+      var safeQid=/^q[0-9]+-[0-9]+$/.test(j.qid||'')?j.qid:'';
+      html+='<button class="qremove" '+(removeBusy?'disabled ':'')+'onclick="removeQueued(\''+safeQid+'\','+i+')" aria-label="Remove from queue">✕ Remove</button>';
+    }
+    html+='</div>';
+  }
+  if(q.length>1){
+    html+='<button class="alt" id="clearQueue" '+(removeBusy?'disabled ':'')+'onclick="clearQueue()">'+
+      (Date.now()<clearArmedUntil?'Tap again to clear all':'Clear queue')+'</button>';
+  }
+  el('queue').innerHTML=html;
+}
+function show(s){
+  if(!s||typeof s!=='object'||s.error)return;
+  state=s;
+  if(s.status==='error'||s.status==='processing')localMsg=null;
+  var songSig=s.song?((s.song.id||'')+'|'+(s.song.instance||'')+'|'+(s.song.title||'')+'|'+(s.song.artist||'')):'';
+  if(songSig!==lastSongSig){lastSongSig=songSig;
+    el('song').textContent=s.song?(s.song.title||'—'):'—';
+    el('song').title=s.song?(s.song.title||''):'';
+    el('artist').textContent=s.song?((s.song.artist||'')+(s.song.karaoke?'':'  ·  original vocals')):'';
+  }
+  renderStatus();
+  if(desiredPlaying!==null&&!!s.playing===desiredPlaying)desiredPlaying=null;
+  el('playBtn').textContent=
+    ((desiredPlaying!==null)?desiredPlaying:!!s.playing)?'❚❚':'▶';
+  var proc=s.status==='processing',hasSong=!!s.song;
+  el('playBtn').disabled=!hasSong||proc;
+  el('restartBtn').disabled=!hasSong||proc;
+  seekEl.disabled=!hasSong||proc;
+  el('nextBtn').disabled=!(hasSong||proc||(Array.isArray(s.queue)&&s.queue.length));
+  var dur=duration();
+  if(pendingSeekPos!==null&&
+     (Math.abs((s.position||0)-pendingSeekPos)<=2||Date.now()>pendingSeekUntil)){
+    pendingSeekPos=null;
+  }
+  if(!seeking&&pendingSeekPos===null){
+    el('time').textContent=fmt(s.position)+' / '+fmt(dur);
+    if(dur)seekEl.value=Math.min(1000,Math.max(0,(s.position||0)/dur*1000));
+    paintRange(seekEl,dur?seekEl.value/10:0);
+  }
+  if(!volActive&&pendingVolume===null&&document.activeElement!==el('vol')&&typeof s.volume==='number'){
+    el('vol').value=Math.round(s.volume*100);
+    el('volPct').textContent=Math.round(s.volume*100)+'%';
+    paintRange(el('vol'),el('vol').value);
+    lsSet('ladiscoteca_volume',String(s.volume));
+  }
+  if(typeof s.lyrics_offset==='number')showOffset(s.lyrics_offset);
+  renderQueue();
+}
+function poll(){
+  if(!SERVER||pollBusy||pinBlocked||document.hidden)return;
+  pollBusy=true;
+  var snap=SERVER+'|'+PIN;
+  apiFetch('/state',{},4000).then(function(d){
+    pollBusy=false;
+    if(snap!==SERVER+'|'+PIN)return;
+    pollFails=0;
+    if(pendingVolume!==null&&Date.now()-lastVolRetry>5000&&
+       typeof d.volume==='number'&&Math.abs(d.volume-pendingVolume)>0.01){
+      lastVolRetry=Date.now();sendVolume(pendingVolume);
+    }
+    if(!pinValidated&&PIN)refreshPinUI('PIN accepted — saved on this device.');
+    pinValidated=true;
+    show(d);
+    if(Date.now()-lastLibraryAt>20000)fetchLibrary();
+    if(healthOk!==true)checkHealth();
+  },function(err){
+    pollBusy=false;
+    if(snap!==SERVER+'|'+PIN)return;
+    if(err.kind==='pin')return; /* PIN UI already shown; stop hammering until PIN changes */
+    pollFails++;
+    if(pollFails>=3){
+      setLocalMsg('Lost contact with the server.\n'+err.fix,undefined,8000);
+      pollFails=0;
+      checkHealth();
+    }
+  });
+}
 el('serverInput').addEventListener('keydown',function(e){if(e.key==='Enter')saveServer()});
+(function restorePrefs(){
+  var v=parseFloat(lsGet('ladiscoteca_volume'));
+  if(isFinite(v)&&v>=0&&v<=1){el('vol').value=Math.round(v*100);el('volPct').textContent=Math.round(v*100)+'%';}
+  paintRange(el('vol'),el('vol').value);
+  paintRange(el('seek'),0);
+  var k=lsGet('ladiscoteca_karaoke');
+  if(k==='0'||k==='1')el('karaoke').checked=(k==='1');
+  el('karaoke').addEventListener('change',function(){
+    lsSet('ladiscoteca_karaoke',el('karaoke').checked?'1':'0');
+  });
+})();
+refreshPinUI();
 setInterval(poll,1000);setInterval(checkHealth,3000);checkHealth();poll();
+function wakeUp(){checkHealth();poll();}
+document.addEventListener('visibilitychange',function(){document.body.classList.toggle('hidden',document.hidden);if(!document.hidden)wakeUp();});
+window.addEventListener('online',wakeUp);
+window.addEventListener('focus',wakeUp);
+window.addEventListener('pageshow',wakeUp);
 </script></body></html>

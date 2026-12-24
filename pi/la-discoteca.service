@@ -1,0 +1,21 @@
+[Unit]
+Description=La Discoteca karaoke server
+After=network-online.target tailscaled.service
+Wants=network-online.target tailscaled.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Edit User and paths for your Pi install (install-pi.sh does this for you).
+User=pi
+WorkingDirectory=/home/pi/La_Discoteca
+ExecStart=/home/pi/La_Discoteca/start.sh
+ExecStop=-/usr/bin/tmux kill-session -t discoteca
+ExecStop=-/usr/bin/tmux kill-session -t pot
+ExecStop=-/usr/bin/tailscale funnel off
+KillMode=process
+SuccessExitStatus=2
+TimeoutStartSec=600
+
+[Install]
+WantedBy=multi-user.target

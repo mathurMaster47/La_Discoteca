@@ -1,17 +1,248 @@
 #!/usr/bin/env python3
 """La Discoteca server — Pi 5 / Chromebook. Stdlib HTTP, optional yt-dlp/demucs/whisper."""
-import json, os, re, sys, time, threading, subprocess, shutil, mimetypes, urllib.request, urllib.parse, urllib.error
+import json, os, re, sys, time, threading, subprocess, shutil, mimetypes, urllib.request, urllib.parse, urllib.error, hmac, hashlib, signal, socket, unicodedata
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+def _env_num(name, default, cast):
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return cast(default)
+    try:
+        return cast(raw)
+    except Exception:
+        # A typo in ~/.config/la-discoteca.env used to die with a bare
+        # traceback; name the variable so start.sh logs point at the fix.
+        print("FATAL: %s=%r is not a number. Fix it in the env file, then restart."
+              % (name, raw), flush=True)
+        sys.exit(2)
+
 ROOT = Path(__file__).resolve().parent
-DATA = Path(os.environ.get("LA_DISCOTECA_DATA", ROOT / "data"))
-DATA.mkdir(parents=True, exist_ok=True)
-PORT = int(os.environ.get("PORT", "8765"))
-VERSION = "1.1.0"
+# An empty LA_DISCOTECA_DATA= in the env file used to mean Path("") == the
+# current directory, so the cache landed wherever start.sh was run from.
+_data_env = (os.environ.get("LA_DISCOTECA_DATA") or "").strip()
+DATA = Path(_data_env) if _data_env else ROOT / "data"
+try:
+    DATA.mkdir(parents=True, exist_ok=True)
+except OSError as e:
+    print("FATAL: cannot create data directory %s (%s). Fix LA_DISCOTECA_DATA "
+          "in the env file, then restart." % (DATA, e), flush=True)
+    sys.exit(2)
+def _fatal_env(name, why):
+    print("FATAL: %s %s. Fix it in the env file, then restart." % (name, why),
+          flush=True)
+    sys.exit(2)
+PORT = _env_num("PORT", "8765", int)
+if not 1 <= PORT <= 65535:
+    # PORT=0 binds a random ephemeral port while start.sh/Funnel wait on the
+    # configured one; >65535 died later with a bare OverflowError.
+    _fatal_env("PORT=%d" % PORT, "is not a usable port (1-65535)")
+VERSION = "1.3.7"
+STARTED_AT = time.time()
+PIN = os.environ.get("LA_DISCOTECA_PIN", "").strip()
+def _env_gb(name, default):
+    gb = _env_num(name, default, float)
+    # nan/inf crashed int() with a bare traceback; a negative cache cap
+    # evicted every cached song, a negative inbox cap rejected all uploads.
+    if gb != gb or abs(gb) == float("inf") or gb < 0 or gb > 1000000:
+        _fatal_env("%s=%r" % (name, os.environ.get(name)),
+                   "must be a number of GB between 0 and 1000000")
+    return int(gb * 1024**3)
+CACHE_MAX_BYTES = _env_gb("LA_DISCOTECA_CACHE_GB", "5")
+QUEUE_MAX = 20
+# A 3-hour compilation / a live stream must not fill the disk or hold the
+# pipeline for half an hour. 0 disables the duration cap (live still refused).
+MAX_DURATION_S = _env_num("LA_DISCOTECA_MAX_DURATION_S", "3600", int)
+if MAX_DURATION_S < 0:
+    _fatal_env("LA_DISCOTECA_MAX_DURATION_S=%d" % MAX_DURATION_S,
+               "must be 0 (no cap) or a positive number of seconds")
+MAX_DURATION_S = min(MAX_DURATION_S, 86400) if MAX_DURATION_S else 0
+# A typo here used to fail every karaoke song with a bare ValueError from
+# inside the pipeline; fall back to the default and say so at boot instead.
+try:
+    DEMUCS_TIMEOUT_S = int(os.environ.get("DEMUCS_TIMEOUT") or 1800)
+except Exception:
+    print("WARNING: DEMUCS_TIMEOUT=%r is not a number; using 1800."
+          % os.environ.get("DEMUCS_TIMEOUT"), flush=True)
+    DEMUCS_TIMEOUT_S = 1800
+DEMUCS_TIMEOUT_S = max(60, min(86400, DEMUCS_TIMEOUT_S))
+DEMUCS_MAX_S = 1200   # >20 min: play original rather than time out stripping
+WHISPER_MAX_S = 900   # >15 min with no lyrics found: do not hog the lyrics lock
+WHISPER_TIMEOUT_S = max(60, min(3600, _env_num("WHISPER_TIMEOUT", "900", int)))
+HEADER_DEADLINE_S = 15   # absolute, trickling headers cannot reset it
+BODY_DEADLINE_S = 30     # JSON bodies; uploads use per-chunk stall timeout
+TV_STALE_S = 15       # no TV report for this long => freeze authoritative pos
+WATCHDOG_INTERVAL_S = 5
+WATCHDOG_END_GRACE_S = 15    # playing past duration+this => advance/stop
+WATCHDOG_FROZEN_S = 600      # frozen (TV gone) this long => advance/stop
+PIN_MAX_FAILURES = 10        # wrong-PIN attempts per client IP ...
+PIN_WINDOW_S = 300           # ... within this window, then 429 until it slides
+UPLOAD_MAX_BYTES = 200 * 1024 * 1024
+INBOX_MAX_BYTES = _env_gb("LA_DISCOTECA_INBOX_GB", "2")
+UPLOAD_DISK_RESERVE_BYTES = 200 * 1024 * 1024  # keep this much free after an upload
+TITLE_MAX = 200
+ARTIST_MAX = 120
+def mono():
+    return time.monotonic()
+def log(*a):
+    print("[%s]" % time.strftime("%H:%M:%S"), *a, flush=True)
 # GitHub Pages UI origin allowed to call this LAN server (see README: mixed content).
 PAGES_ORIGIN = "https://mathurmaster47.github.io"
-LOCK = threading.Lock()
+# DNS-rebinding guard: a hostile domain resolving to this LAN/Funnel host
+# must not become a same-origin controller. Only loopback, private/link-local
+# IPs, Tailscale *.ts.net, mDNS *.local, and env-listed hosts are served.
+ALLOWED_HOSTS = {h.strip().lower() for h in
+                 os.environ.get("LA_DISCOTECA_ALLOWED_HOSTS", "").split(",") if h.strip()}
+def _host_allowed(host_header):
+    host = (host_header or "").strip().lower()
+    if not host or len(host) > 255 or any(c in host for c in " /\\@"):
+        return False
+    if host.startswith("["):  # [::1]:8080
+        name = host[1:].split("]", 1)[0]
+    else:
+        name = host.rsplit(":", 1)[0] if host.count(":") == 1 else host
+    name = name.rstrip(".")
+    if name in ALLOWED_HOSTS or name in ("localhost",):
+        return True
+    if name.endswith(".ts.net") or name.endswith(".local"):
+        return True
+    if "." not in name and re.fullmatch(r'[a-z0-9]([a-z0-9-]*[a-z0-9])?', name):
+        return True  # single-label LAN hostname; attacker FQDNs are dotted
+    try:
+        import ipaddress
+        ip = ipaddress.ip_address(name)
+        return ip.is_loopback or ip.is_private or ip.is_link_local or ip in ipaddress.ip_network('100.64.0.0/10')
+    except Exception:
+        return False
+LOCK = threading.RLock()  # handlers assign job seq synchronously under LOCK
+JOB_LOCK = threading.Lock()  # one pipeline at a time: no parallel Demucs/Whisper OOM
+LYRICS_LOCK = threading.Lock()  # lyrics jobs serialised, but never block playback
+SEARCH_LOCK = threading.Lock()  # one yt-dlp search/playlist expansion at a time
+_qid=[0]
+_CLEANUP_LOCK = threading.Lock()  # one eviction scan at a time
+_STREAMS = {}  # sid -> open audio streams; eviction must skip these
+_STREAMS_LOCK = threading.Lock()
+SETTINGS_FILE = DATA / "settings.json"
+LIBRARY_FILE = DATA / "library.json"
+HISTORY_MAX = 50
+FAVOURITES_MAX = 100
+PLAYLIST_FETCH_MAX = 50
+
+def _json_safe(obj):
+    """Replace non-finite floats (NaN/Infinity from corrupt cache files or
+    hostile input) so json.dumps(allow_nan=False) can never crash a handler
+    or write invalid JSON the UI cannot parse."""
+    if isinstance(obj, float):
+        return obj if obj == obj and abs(obj) != float("inf") else 0.0
+    if isinstance(obj, dict):
+        return {k: _json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_json_safe(v) for v in obj]
+    return obj
+
+def _dumps(obj):
+    return json.dumps(_json_safe(obj), ensure_ascii=False, allow_nan=False)
+
+def _read_json(path, default, max_bytes=5 * 1024 * 1024):
+    try:
+        if path.stat().st_size > max_bytes:
+            return default  # a corrupt/hostile multi-GB state file must not OOM boot
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, type(default)) else default
+    except Exception:
+        return default  # corrupt/missing persisted state must never stop boot
+
+def _write_json(path, data):
+    tmp = path.with_name("%s.%d-%d-%d.tmp" % (path.name, os.getpid(),
+                                              threading.get_ident(), time.time_ns()))
+    try:
+        tmp.write_text(_dumps(data), encoding="utf-8")
+        os.replace(tmp, path)
+    except Exception as e:
+        log("persist failed", path.name, e)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+def _clamp_float(v, lo, hi, fallback):
+    if isinstance(v, bool):
+        return fallback  # JSON true is not volume=1 / seek to 1s / duration 1
+    try:
+        v = float(v)
+    except Exception:
+        return fallback
+    if v != v or v in (float("inf"), float("-inf")):
+        return fallback
+    return max(lo, min(hi, v))
+
+def _clamp_duration(v, fallback=0):
+    """Every duration that reaches state/meta/UI: finite, 0..24h. A NaN or
+    1e308 from a corrupt meta.json used to poison /state and the watchdog."""
+    return _clamp_float(v, 0, 86400, fallback)
+
+def _truncate(v, limit):
+    return v.strip()[:limit] if isinstance(v, str) else ""
+
+_SETTINGS = _read_json(SETTINGS_FILE, {})
+_LIBRARY = _read_json(LIBRARY_FILE, {})
+if not isinstance(_LIBRARY.get("history"), list): _LIBRARY["history"] = []
+if not isinstance(_LIBRARY.get("favourites"), list): _LIBRARY["favourites"] = []
+
+def persist_settings():
+    _write_json(SETTINGS_FILE, {"volume": STATE["volume"],
+                                "lyrics_offset": STATE["lyrics_offset"]})
+
+def _clean_entry(e):
+    """Validate a history/favourite entry; anything malformed is dropped
+    rather than served to the UI or replayed."""
+    if not isinstance(e, dict):
+        return None
+    vid = e.get("id")
+    if not (isinstance(vid, str) and re.fullmatch(r'[A-Za-z0-9_-]{11}', vid)):
+        vid = yt_id(e.get("url") or "") if 'yt_id' in globals() else None
+    if not vid:
+        return None
+    title = e.get("title") if isinstance(e.get("title"), str) else ""
+    artist = e.get("artist") if isinstance(e.get("artist"), str) else ""
+    return {"id": vid, "url": "https://www.youtube.com/watch?v=" + vid,
+            "title": _truncate(title, TITLE_MAX) or vid,
+            "artist": _truncate(artist, ARTIST_MAX),
+            "duration": _clamp_duration(e.get("duration")),
+            "karaoke": e.get("karaoke", True) is not False,
+            "played_at": _clamp_float(e.get("played_at"), 0, 4102444800, 0)}
+
+def library_public():
+    with LOCK:
+        # Clean first, then collect ids: collecting from the raw list crashed
+        # /library on a malformed persisted entry (non-dict / missing id).
+        def cleaned(entries, cap):
+            out = []
+            for e in entries if isinstance(entries, list) else []:
+                c = _clean_entry(e)
+                if c:
+                    out.append(c)
+                if len(out) >= cap:
+                    break
+            return out
+        history = cleaned(_LIBRARY.get("history"), HISTORY_MAX)
+        favourites = cleaned(_LIBRARY.get("favourites"), FAVOURITES_MAX)
+        fav_ids = {e["id"] for e in favourites}
+        for c in history + favourites:
+            c["favourite"] = c["id"] in fav_ids
+        return {"history": history, "favourites": favourites}
+
+def _save_library():
+    _write_json(LIBRARY_FILE, _LIBRARY)
+
+def record_history(song):
+    entry = _clean_entry(dict(song or {}, played_at=time.time()))
+    if not entry:
+        return
+    with LOCK:
+        _LIBRARY["history"] = [e for e in _LIBRARY["history"]
+                               if not (isinstance(e, dict) and e.get("id") == entry["id"])]
+        _LIBRARY["history"].insert(0, entry)
+        del _LIBRARY["history"][HISTORY_MAX:]
+        _save_library()
 
 STATE = {
     "status": "idle",          # idle|processing|ready|playing|paused|error
@@ -19,14 +250,23 @@ STATE = {
     "song": None,              # {id,title,artist,duration,karaoke,audio_url,lyrics_url}
     "playing": False,
     "position": 0.0,           # seconds, authoritative target for TV
-    "position_at": time.time(),
-    "volume": 0.8,
+    "position_at": mono(),     # monotonic: laptop sleep must not skip the song
+    "volume": _clamp_float(_SETTINGS.get("volume"), 0, 1, 0.8),
+    # +offset = lyrics shown earlier (use when lyrics lag the singing).
+    "lyrics_offset": _clamp_float(_SETTINGS.get("lyrics_offset"), -10, 10, 0),
     "queue": [],
     "command_seq": 0,
-    "command": None,           # {type, value, seq}
+    "command": None,           # {type, value, seq} latest, for old TV clients
+    "commands": [],            # ring of recent commands, for newer clients
     "tv": {"position": 0, "duration": 0, "seen_at": 0},
     "job_seq": 0,
     "deps": {},
+    "_tv_seen_mono": 0.0,
+    "_pos_frozen": False,
+    "_song_started_mono": 0.0,
+    "_play_seq": 0,
+    "_processing_key": None,
+    "_processing_karaoke": True,
 }
 
 def deps():
@@ -36,41 +276,118 @@ def deps():
     d["faster_whisper"] = _module("faster_whisper")
     d["whisper"] = _module("whisper")
     d["ffmpeg"] = bool(shutil.which("ffmpeg"))
+    d["ffprobe"] = bool(shutil.which("ffprobe"))
     return d
 
 def _module(name):
     try:
-        __import__(name); return True
+        import importlib.util
+        return importlib.util.find_spec(name) is not None
     except Exception:
         return False
 
-STATE["deps"] = deps()
+_deps_at = [0]
+def deps_cached(force=False):
+    if force or time.time() - _deps_at[0] > 300:
+        _deps_at[0] = time.time()  # claim first: simultaneous polls must not all re-check
+        STATE["deps"] = deps()
+    return STATE["deps"]
+STATE["deps"] = deps(); _deps_at[0] = time.time()
 
-def now_pos():
-    if STATE["playing"]:
-        return STATE["position"] + (time.time() - STATE["position_at"])
-    return STATE["position"]
+def _tv_stale():
+    seen = STATE.get("_tv_seen_mono") or 0
+    return bool(seen) and mono() - seen > TV_STALE_S
+
+def now_pos(mutate=True):
+    """Authoritative position. Caller should hold LOCK (it may re-anchor).
+    If the TV stops reporting (Funnel drop / laptop sleep / TV off) the audio
+    has stalled at its buffer, so freeze instead of advancing to the end and
+    skipping the rest of the song on reconnect. A TV report unfreezes.
+    mutate=False (HEAD) computes the same value without re-anchoring."""
+    if not STATE["playing"]:
+        return STATE["position"]
+    if STATE.get("_pos_frozen"):
+        return STATE["position"]
+    elapsed = max(0.0, mono() - STATE["position_at"])
+    if _tv_stale():
+        seen = STATE["_tv_seen_mono"]
+        allowed = (seen - STATE["position_at"] + TV_STALE_S) if seen >= STATE["position_at"] else TV_STALE_S
+        frozen = STATE["position"] + max(0.0, min(elapsed, allowed))
+        if not mutate:
+            return frozen
+        STATE["position"] = frozen
+        STATE["position_at"] = mono()
+        STATE["_pos_frozen"] = True
+        log("TV not reporting for >%ds: position frozen at %.1fs" % (TV_STALE_S, STATE["position"]))
+        return STATE["position"]
+    return STATE["position"] + elapsed
 
 def set_command(ctype, value=None):
     STATE["command_seq"] += 1
     STATE["command"] = {"type": ctype, "value": value, "seq": STATE["command_seq"]}
+    # Single-slot command can be overwritten before the TV's 1s poll (e.g.
+    # volume right after load). Keep a ring so newer clients can replay all.
+    STATE["commands"] = (STATE.get("commands") or [])[-7:] + [STATE["command"]]
 
-def public_state():
+def apply_seek(pos):
+    """Seek only a loaded, non-processing song; a stray seek during download
+    used to hit the old song / the next song. Returns True if applied."""
+    with LOCK:
+        if not STATE["song"] or STATE["status"] not in ("playing", "paused"):
+            return False
+        dur = _clamp_duration((STATE["song"] or {}).get("duration"))
+        STATE["position"] = max(0.0, min(_clamp_float(pos, 0, 86400, 0), dur or 86400))
+        STATE["position_at"] = mono()
+        STATE["_pos_frozen"] = _tv_stale()
+        set_command("seek", STATE["position"])
+        return True
+
+def public_state(mutate=True):
     with LOCK:
         s = dict(STATE)
-        pos = now_pos()
-        dur = (STATE["song"] or {}).get("duration") or 0
+        pos = now_pos(mutate=mutate)
+        dur = _clamp_duration((STATE["song"] or {}).get("duration"))
         if dur: pos = min(pos, dur)
-        s["position"] = round(max(0.0, pos), 2)
-        s["queue"] = list(STATE["queue"])
+        s["position"] = round(_clamp_float(pos, 0, 86400, 0), 2)
+        # Copy nested dicts too: _send JSON-encodes after LOCK is released,
+        # and a concurrent job must not mutate a response mid-encode.
+        if isinstance(s.get("song"), dict):
+            s["song"] = dict(s["song"])
+            s["song"]["title"] = _truncate(s["song"].get("title"), TITLE_MAX)
+            s["song"]["artist"] = _truncate(s["song"].get("artist"), ARTIST_MAX)
+            s["song"]["duration"] = dur
+        if isinstance(s.get("command"), dict): s["command"] = dict(s["command"])
+        if isinstance(s.get("deps"), dict): s["deps"] = dict(s["deps"])
+        s["commands"] = [dict(c) if isinstance(c, dict) else c
+                         for c in (STATE.get("commands") or [])]
+        s["tv"] = dict(STATE.get("tv") or {})
+        s["tv"]["position"] = _clamp_float(s["tv"].get("position"), 0, 86400, 0)
+        s["tv"]["duration"] = _clamp_duration(s["tv"].get("duration"))
+        s["queue"] = [{"qid": q.get("qid"), "url": q.get("url"),
+                       "title": _truncate(q.get("title"), TITLE_MAX) or None,
+                       "karaoke": q.get("karaoke", True),
+                       "local": bool(q.get("local_file"))} for q in STATE["queue"]]
+        for k in list(s):
+            if k.startswith("_") or k in ("job_seq", "failures"):
+                s.pop(k, None)
+        s["tv_seen_age_s"] = round(mono() - STATE["_tv_seen_mono"], 1) if STATE.get("_tv_seen_mono") else None
+        s["position_frozen"] = bool(STATE.get("_pos_frozen")
+                                    or (not mutate and STATE["playing"] and _tv_stale()))
         return s
 
 # ---------------- transliteration (pure python Devanagari -> Roman) ----------------
-_VOWELS = {'अ':'a','आ':'aa','इ':'i','ई':'ee','उ':'u','ऊ':'oo','ऋ':'ri','ए':'e','ऐ':'ai','ओ':'o','औ':'au','ऑ':'o'}
-_MATRAS = {'ा':'aa','ि':'i','ी':'ee','ु':'u','ू':'oo','ृ':'ri','े':'e','ै':'ai','ो':'o','ौ':'au','ॉ':'o','ं':'n','ँ':'n','ः':'h','्':''}
+_VOWELS = {'अ':'a','आ':'aa','इ':'i','ई':'ee','उ':'u','ऊ':'oo','ऋ':'ri','ए':'e','ऐ':'ai','ओ':'o','औ':'au','ऑ':'o','ॐ':'om'}
+# Vowel signs only. Anusvara/chandrabindu/visarga (_SIGNS) are NOT vowel
+# signs: संगीत is sangeet, not sngeet -- the consonant keeps its vowel.
+_MATRAS = {'ा':'aa','ि':'i','ी':'ee','ु':'u','ू':'oo','ृ':'ri','े':'e','ै':'ai','ो':'o','ौ':'au','ॉ':'o'}
+_SIGNS = {'ं':'n','ँ':'n','ः':'h'}
 _CONS = {'क':'k','ख':'kh','ग':'g','घ':'gh','ङ':'ng','च':'ch','छ':'chh','ज':'j','झ':'jh','ञ':'ny',
 'ट':'t','ठ':'th','ड':'d','ढ':'dh','ण':'n','त':'t','थ':'th','द':'d','ध':'dh','न':'n','प':'p','फ':'ph','ब':'b','भ':'bh','म':'m',
-'य':'y','र':'r','ल':'l','व':'v','श':'sh','ष':'sh','स':'s','ह':'h','ळ':'l','ड़':'r','ढ़':'rh','क़':'q','ख़':'kh','ग़':'g','ज़':'z','फ़':'f'}
+'य':'y','र':'r','ल':'l','व':'v','श':'sh','ष':'sh','स':'s','ह':'h','ळ':'l'}
+# Nukta forms arrive as base + U+093C (or precomposed); the old table keyed
+# them as two-codepoint strings the per-char loop could never match, so
+# फ़िल्म came out as pha़ilm. Map base -> nukta form instead.
+_NUKTA = {'ड':'r','ढ':'rh','क':'q','ख':'kh','ग':'g','ज':'z','फ':'f'}
 _DIGITS = {'०':'0','१':'1','२':'2','३':'3','४':'4','५':'5','६':'6','७':'7','८':'8','९':'9'}
 
 def transliterate(text):
@@ -82,30 +399,96 @@ def transliterate(text):
         return _t(text, sanscript.DEVANAGARI, sanscript.ITRANS).lower()
     except Exception:
         pass
+    # NFD splits precomposed nukta letters; drop ZWJ/ZWNJ and dandas.
+    text = unicodedata.normalize("NFD", text).replace("‌", "").replace("‍", "")
+    # Tokens [text, kind]: kind vowel|schwa|cons|break, for schwa deletion.
     out, i, chars = [], 0, list(text)
+    def tok(text_, kind="break"):
+        out.append([text_, kind])
+    def peek(j):
+        return chars[j] if j < len(chars) else ''
+    def sign_text(j):
+        # Anusvara assimilates: संबंध sambandh, कंप्यूटर kampyootar.
+        # (peek() may be '' and '' in 'पफबभम' is True: word-final ं is n.)
+        if chars[j] == 'ं' and peek(j + 1) and peek(j + 1) in 'पफबभम':
+            return 'm'
+        return _SIGNS[chars[j]]
     while i < len(chars):
         c = chars[i]
         if c in _DIGITS:
-            out.append(_DIGITS[c]); i += 1; continue
+            tok(_DIGITS[c]); i += 1; continue
+        if c in ("।", "॥"):
+            tok("."); i += 1; continue
         if c in _VOWELS:
-            out.append(_VOWELS[c]); i += 1; continue
+            tok(_VOWELS[c], "vowel"); i += 1
+            if peek(i) in _SIGNS:
+                out[-1][0] += sign_text(i); i += 1
+            continue
         if c in _CONS:
-            base = _CONS[c]
-            nxt = chars[i+1] if i + 1 < len(chars) else ''
-            if nxt == '्':            # halant: no inherent a
-                out.append(base); i += 2; continue
-            if nxt in _MATRAS:
-                out.append(base + _MATRAS[nxt]); i += 2; continue
-            # inherent 'a', dropped at word end (schwa deletion, approximate)
-            if nxt == '' or nxt.isspace():
-                out.append(base)
+            base, i = _CONS[c], i + 1
+            if peek(i) == '़':        # nukta
+                base = _NUKTA.get(c, base); i += 1
+            if peek(i) == '्':        # halant: no inherent a
+                # ज्ञ is pronounced gy (ज्ञानी = gyaanee), स्व/द्व keep v.
+                if c == 'ज' and peek(i + 1) == 'ञ':
+                    i += 2
+                    if peek(i) in _MATRAS:
+                        tok('gy' + _MATRAS[peek(i)], "vowel"); i += 1
+                    else:
+                        tok('gy', "cons"); tok('a', "schwa")
+                else:
+                    tok(base, "cons"); i += 1
+                continue
+            if peek(i) in _MATRAS:
+                tok(base + _MATRAS[peek(i)], "vowel"); i += 1
+            elif peek(i) in _SIGNS:
+                # Nasalised schwa never deletes (संगीत sangeet).
+                tok(base + 'a' + sign_text(i), "vowel"); i += 1
+                continue
+            elif peek(i) not in _CONS and peek(i) not in _VOWELS:
+                tok(base, "cons")     # word end / punctuation/danda
             else:
-                out.append(base + 'a')
-            i += 1; continue
+                tok(base, "cons"); tok('a', "schwa")
+            if peek(i) in _SIGNS:
+                out[-1][0] += sign_text(i); i += 1
+                if out[-1][1] == "schwa":
+                    out[-1][1] = "vowel"
+            continue
         if c in _MATRAS:
-            out.append(_MATRAS[c]); i += 1; continue
-        out.append(c); i += 1
-    return ''.join(out)
+            tok(_MATRAS[c], "vowel"); i += 1; continue
+        if c in _SIGNS:
+            tok(sign_text(i), "vowel"); i += 1; continue
+        if c == '्':
+            i += 1; continue
+        tok(c); i += 1
+    # Medial schwa deletion, right to left: लड़का larkaa, कितना kitnaa,
+    # धड़कन dharkan -- but नमक namak and कनक kanak keep theirs, because the
+    # following syllable has no surviving vowel.
+    deleted = [False] * len(out)
+    for idx in range(len(out) - 1, -1, -1):
+        if out[idx][1] != "schwa":
+            continue
+        prev_vowel = False
+        for j in range(idx - 1, -1, -1):
+            if out[j][1] == "break":
+                break
+            if out[j][1] in ("vowel", "schwa"):
+                # After a closed syllable the schwa stays: ज़िंदगी zindagee.
+                prev_vowel = not (out[j][1] == "vowel" and out[j][0].endswith(("n", "m")))
+                break
+        if not prev_vowel:
+            continue
+        # Delete only before a single-consonant syllable with a surviving
+        # vowel; before a cluster (मोहब्बत mohabbat) the schwa stays.
+        j = idx + 1
+        if j < len(out) and out[j][1] == "vowel":
+            deleted[idx] = True       # next syllable is cons+matra (kaa, mee)
+        elif j < len(out) and out[j][1] == "cons":
+            j += 1
+            if j < len(out) and (out[j][1] == "vowel"
+                                 or (out[j][1] == "schwa" and not deleted[j])):
+                deleted[idx] = True
+    return ''.join(text_ for (text_, _), d in zip(out, deleted) if not d)
 
 # ---------------- translation (pluggable, no key) ----------------
 def translate_lines(lines, target="en"):
@@ -114,16 +497,25 @@ def translate_lines(lines, target="en"):
     Returns list same length; empty strings on failure. TODO: swap provider here."""
     if os.environ.get("LA_DISCOTECA_NO_TRANSLATE"):
         return [""] * len(lines)
-    base = os.environ.get("TRANSLATE_URL", "https://api.mymemory.translated.net/get")
+    base = os.environ.get("TRANSLATE_URL") or "https://api.mymemory.translated.net/get"
     out = []
+    deadline = time.time() + 25  # never let translation stall a song
     for line in lines[:80]:  # cap free-tier usage
+        if time.time() > deadline:
+            out.append(""); continue
         if not line.strip() or not re.search(r'[^\x00-\x7F]', line):
             out.append(""); continue
         try:
-            q = urllib.parse.urlencode({"q": line[:450], "langpair": "autodetect|" + target})
-            with urllib.request.urlopen(base + "?" + q, timeout=8) as r:
-                data = json.loads(r.read().decode("utf-8", "replace"))
+            # MyMemory caps q at ~500 BYTES: 450 Devanagari chars is ~1350
+            # bytes and silently failed. Truncate by bytes, name Hindi.
+            qtext = line.encode("utf-8")[:450].decode("utf-8", "ignore")
+            src = "hi" if re.search(r'[\u0900-\u097F]', line) else "autodetect"
+            q = urllib.parse.urlencode({"q": qtext, "langpair": src + "|" + target})
+            with urllib.request.urlopen(base + "?" + q, timeout=max(1, min(8, deadline - time.time()))) as r:
+                data = json.loads(r.read(65536).decode("utf-8", "replace"))
             txt = (data.get("responseData") or {}).get("translatedText", "")
+            if not isinstance(txt, str): txt = ""
+            txt = txt[:500]
             out.append("" if "MYMEMORY WARNING" in txt.upper() else txt)
         except Exception:
             out.append("")
@@ -134,381 +526,2367 @@ def translate_lines(lines, target="en"):
 def parse_lrc(lrc):
     lines = []
     for raw in (lrc or "").splitlines():
-        m = re.match(r'\[(\d+):(\d+(?:\.\d+)?)\]\s*(.*)', raw.strip())
-        if m:
-            lines.append({"time": int(m.group(1)) * 60 + float(m.group(2)), "text": m.group(3).strip()})
-    return [l for l in lines if l["text"]]
+        raw = raw.strip()
+        # One line may carry several timestamps (repeated chorus):
+        # [00:01.00][00:05.00]text -- old parser kept "[00:05.00]text" as text.
+        stamps = re.findall(r'\[(?:(\d+):)?(\d+):(\d+(?:\.\d+)?)\]', raw)
+        text = re.sub(r'^(\[(?:\d+:)?\d+:\d+(?:\.\d+)?\]\s*)+', '', raw).strip()
+        # [mm:ss.xx] vs [hh:mm:ss.xx]: first group present means hours.
+        for h, m, sec in stamps:
+            if len(h) > 6 or len(m) > 6 or len(sec) > 12:
+                continue  # absurd digit counts: skip, never int()-crash
+            t = _clamp_float((int(h) * 3600 if h else 0) + int(m) * 60 + float(sec),
+                             0, 86400, 0)
+            if text:
+                lines.append({"time": t, "text": text[:500]})
+    return sorted(lines, key=lambda l: l["time"])
+
+def clean_title(title):
+    """YouTube titles defeat LRCLIB exact match: 'Song (Official Video) |
+    Artist'. Strip packaging only, for the lyrics query (display unchanged)."""
+    t = re.sub(r'[\(\[][^\)\]]*(official|lyrics?|video|audio|hd|4k|visualiser|visualizer|mv|full song)[^\)\]]*[\)\]]',
+               '', title or '', flags=re.I)
+    t = t.split('|')[0]
+    return re.sub(r'\s+', ' ', t).strip(' -') or (title or '')
+
+def clean_artist(artist):
+    return re.sub(r'\s*-\s*Topic$', '', artist or '').strip()
+
+def pick_lrclib(results, title="", artist="", duration=0):
+    """Search fallback used to take the first synced hit even if it was a
+    different-length live/remix version, so every line was mistimed."""
+    cands = [r for r in (results or []) if isinstance(r, dict)
+             and (isinstance(r.get("syncedLyrics"), str) and r["syncedLyrics"].strip()
+                  or isinstance(r.get("plainLyrics"), str) and r["plainLyrics"].strip())]
+    if not cands:
+        return None
+    duration = _clamp_duration(duration)
+    def score(r):
+        rd = _clamp_duration(r.get("duration"))
+        diff = abs(rd - duration) if duration and rd else 9999
+        return (0 if r.get("syncedLyrics") else 1, diff)
+    cands.sort(key=score)
+    best = cands[0]
+    # A synced version minutes longer/shorter is worse than plain lyrics.
+    if duration and best.get("syncedLyrics") and _clamp_duration(best.get("duration")) \
+            and abs(_clamp_duration(best.get("duration")) - duration) > 60:
+        plain = [r for r in cands if r.get("plainLyrics")]
+        if plain:
+            return plain[0]
+    return best
 
 def fetch_lrclib(title, artist="", duration=0):
     headers = {"User-Agent": "LaDiscoteca/1.0 (personal karaoke)"}
     def get(url):
         req = urllib.request.Request(url, headers=headers)
         with urllib.request.urlopen(req, timeout=12) as r:
-            return json.loads(r.read().decode("utf-8", "replace"))
+            # Cap the read: a broken/hostile endpoint must not OOM the server.
+            return json.loads(r.read(2 * 1024 * 1024).decode("utf-8", "replace"))
+    title, artist = clean_title(_truncate(title, TITLE_MAX)), clean_artist(_truncate(artist, ARTIST_MAX))
+    duration = _clamp_duration(duration)
     try:
         q = urllib.parse.urlencode({"track_name": title, "artist_name": artist,
                                     **({"duration": int(duration)} if duration else {})})
         data = get("https://lrclib.net/api/get?" + q)
-        if data.get("syncedLyrics") or data.get("plainLyrics"):
+        if isinstance(data, dict) and isinstance(data.get("syncedLyrics"), str) \
+                and data["syncedLyrics"].strip():
             return data
+        # Plain-only exact hit: still search, a synced version may exist.
+        exact_plain = data if isinstance(data, dict) and isinstance(
+            data.get("plainLyrics"), str) and data["plainLyrics"].strip() else None
     except Exception:
         pass
     try:
         q = urllib.parse.urlencode({"q": (artist + " " + title).strip()})
-        results = get("https://lrclib.net/api/search?" + q)
-        best = None
-        for r in results or []:
-            if r.get("syncedLyrics"):
-                best = r; break
-            if r.get("plainLyrics") and best is None:
-                best = r
-        return best
+        return pick_lrclib(get("https://lrclib.net/api/search?" + q), title, artist, duration) or exact_plain
     except Exception:
-        return None
+        return exact_plain
 
 def enrich_lyrics(lines):
     texts = [l["text"] for l in lines]
     translit = [transliterate(t) for t in texts]
     translated = translate_lines(texts)
     for l, tr, tl in zip(lines, translit, translated):
-        l["transliteration"] = tr
-        l["translation"] = tl
+        l["transliteration"] = tr[:500] if isinstance(tr, str) else ""
+        l["translation"] = tl[:500] if isinstance(tl, str) else ""
     return lines
 
 def whisper_lines(audio_path):
+    """Transcribe in a child process with a hard timeout. In-process
+    faster-whisper cannot be killed: a pathological file held LYRICS_LOCK
+    (and ~GB RAM) forever, starving every later song's lyrics."""
+    code = (
+        "import json,os,sys\n"
+        "path,model=sys.argv[1],os.environ.get('WHISPER_MODEL') or 'tiny'\n"
+        "out=[]\n"
+        "try:\n"
+        " from faster_whisper import WhisperModel\n"
+        " m=WhisperModel(model,device='cpu',compute_type='int8')\n"
+        " segs,_=m.transcribe(path,beam_size=1)\n"
+        " for s in segs:\n"
+        "  t=(s.text or '').strip()\n"
+        "  if t: out.append({'time':float(s.start or 0),'text':t[:500]})\n"
+        "  if len(out)>=1000: break\n"
+        "except Exception:\n"
+        " try:\n"
+        "  import whisper\n"
+        "  r=whisper.load_model(model).transcribe(path)\n"
+        "  out=[{'time':float(s.get('start') or 0),'text':s['text'].strip()[:500]}"
+        " for s in (r.get('segments') or [])[:1000]"
+        " if isinstance(s,dict) and isinstance(s.get('text'),str) and s['text'].strip()]\n"
+        " except Exception: out=[]\n"
+        "print(json.dumps(out))\n")
     try:
-        from faster_whisper import WhisperModel
-        model = WhisperModel(os.environ.get("WHISPER_MODEL", "tiny"), device="cpu", compute_type="int8")
-        segments, _info = model.transcribe(str(audio_path), beam_size=1)
-        return [{"time": float(s.start), "text": s.text.strip()} for s in segments if s.text.strip()]
-    except Exception:
-        pass
-    try:
-        import whisper
-        model = whisper.load_model(os.environ.get("WHISPER_MODEL", "tiny"))
-        result = model.transcribe(str(audio_path))
-        return [{"time": float(s["start"]), "text": s["text"].strip()}
-                for s in result.get("segments", []) if s["text"].strip()]
-    except Exception:
-        return []
-
+        r = run([sys.executable, "-c", code, str(audio_path)],
+                timeout=WHISPER_TIMEOUT_S, max_output=4*1024*1024)
+        if r.returncode != 0:
+            log("whisper: child failed rc=%s" % r.returncode); return []
+        data = json.loads((r.stdout or "[]").strip().splitlines()[-1])
+        return [{"time": _clamp_float(x.get("time"), 0, 86400, 0),
+                 "text": x["text"][:500]} for x in data[:1000]
+                if isinstance(x, dict) and isinstance(x.get("text"), str)
+                and x["text"].strip()]
+    except Exception as e:
+        log("whisper: timed out/failed:", repr(e)); return []
 def parse_vtt(path):
-    lines, cur_time = [], None
-    for raw in Path(path).read_text(encoding="utf-8", errors="replace").splitlines():
-        m = re.match(r'(\d+):(\d+):(\d+)\.(\d+)\s*-->', raw)
-        if m:
-            cur_time = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3))
+    """Block parser. The old line parser turned NOTE blocks, cue numbers and
+    mm:ss timestamps into lyric lines, and dropped fractional seconds."""
+    lines = []
+    # A subtitle file is normally KBs; never read an unbounded one into RAM.
+    with open(path, "rb") as fh:
+        raw = fh.read(5 * 1024 * 1024 + 1)
+    if len(raw) > 5 * 1024 * 1024:
+        return []
+    text = raw.decode("utf-8", "replace")
+    for block in re.split(r'\n\s*\n', text):
+        rows = [r.strip() for r in block.splitlines() if r.strip()]
+        if not rows or rows[0].startswith(("WEBVTT", "NOTE", "STYLE", "REGION")):
             continue
-        text = re.sub(r'<[^>]+>', '', raw).strip()
-        if text and cur_time is not None and text not in ("WEBVTT",) and not text.startswith(("Kind:", "Language:")):
-            if not lines or lines[-1]["text"] != text:
-                lines.append({"time": float(cur_time), "text": text})
+        stamp_at = next((i for i, r in enumerate(rows) if '-->' in r), None)
+        if stamp_at is None:
+            continue
+        m = re.match(r'(?:(\d+):)?(\d+):(\d+(?:\.\d+)?)\s*-->', rows[stamp_at])
+        if not m:
+            continue
+        if len(m.group(1) or "") > 6 or len(m.group(2)) > 6 or len(m.group(3)) > 12:
+            continue
+        t = _clamp_float((int(m.group(1)) * 3600 if m.group(1) else 0)
+                         + int(m.group(2)) * 60 + float(m.group(3)), 0, 86400, 0)
+        cue = ' '.join(re.sub(r'<[^>]+>', '', r).strip() for r in rows[stamp_at + 1:])
+        cue = re.sub(r'\s+', ' ', cue).strip()
+        if cue and (not lines or lines[-1]["text"] != cue):
+            lines.append({"time": t, "text": cue[:500]})
     return lines
 
 # ---------------- processing pipeline ----------------
 def yt_id(url):
-    m = re.search(r'(?:v=|youtu\.be/|shorts/|embed/)([A-Za-z0-9_-]{6,})', url or "")
-    return m.group(1) if m else None
+    if not isinstance(url, str): return None
+    try: u = urllib.parse.urlparse(url.strip())
+    except Exception: return None
+    host = (u.hostname or "").lower()
+    if host not in ("youtube.com","www.youtube.com","m.youtube.com","music.youtube.com","youtu.be","www.youtu.be",
+                    "youtube-nocookie.com","www.youtube-nocookie.com"):
+        return None
+    vid = None
+    if host.endswith("youtu.be"):
+        vid = u.path.strip("/").split("/")[0]
+    elif u.path == "/watch":
+        vid = urllib.parse.parse_qs(u.query).get("v", [None])[0]
+    else:
+        m = re.match(r'/(?:shorts|embed|live|v)/([A-Za-z0-9_-]{11})', u.path)
+        vid = m.group(1) if m else None
+    return vid if vid and re.fullmatch(r'[A-Za-z0-9_-]{11}', vid) else None
 
-def run(cmd, **kw):
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=kw.get("timeout", 1800))
-
-def process_song(job):
-    """job: {url|local_file, karaoke, title?} Runs in background thread."""
-    karaoke = job.get("karaoke", True)
-    seq = job.get("_seq")
-    def stale():
-        with LOCK: return seq is not None and seq != STATE["job_seq"]
+def yt_reject_reason(url):
+    """Specific message for YouTube links that are not one song, else None.
+    A watch link with &list= plays just that song (--no-playlist)."""
+    if not isinstance(url, str) or yt_id(url):
+        return None
     try:
+        u = urllib.parse.urlparse(url.strip())
+    except Exception:
+        return None
+    host = (u.hostname or "").lower()
+    if "youtube" not in host and "youtu.be" not in host:
+        return None
+    q = urllib.parse.parse_qs(u.query)
+    if u.path == "/playlist" or (q.get("list") and not q.get("v")):
+        return ("That is a playlist link. Press Queue to add its songs, "
+                "or open one song in the playlist and paste its link.")
+    if u.path.startswith(("/channel/", "/@", "/user/", "/c/")):
+        return "That is a channel link, not a song. Paste the link to the song itself."
+    if u.path.startswith("/clip/"):
+        return "That is a YouTube clip link, not the full song. Paste the original video link."
+    if u.path.startswith("/results"):
+        return "That is a search-results link, not a song. Open the song and paste its link."
+    return None
+def yt_url(vid):
+    return "https://www.youtube.com/watch?v=" + vid
+
+# Clean the persisted library once at boot (now that yt_id exists for
+# _clean_entry): malformed/duplicate entries used to count towards the
+# favourites cap, so a corrupt file could make favouriting impossible
+# while /library showed an empty list.
+for _key, _cap in (("history", HISTORY_MAX), ("favourites", FAVOURITES_MAX)):
+    _cleaned, _seen = [], set()
+    for _e in _LIBRARY.get(_key) or []:
+        _c = _clean_entry(_e)
+        if _c and _c["id"] not in _seen:
+            _seen.add(_c["id"]); _cleaned.append(_c)
+        if len(_cleaned) >= _cap:
+            break
+    _LIBRARY[_key] = _cleaned
+del _key, _cap, _cleaned, _seen
+
+def yt_playlist_id(url):
+    if not isinstance(url, str): return None
+    try: u = urllib.parse.urlparse(url.strip())
+    except Exception: return None
+    host = (u.hostname or "").lower()
+    if host not in ("youtube.com","www.youtube.com","m.youtube.com","music.youtube.com"):
+        return None
+    q = urllib.parse.parse_qs(u.query)
+    pid = (q.get("list") or [None])[0]
+    if pid and re.fullmatch(r'[A-Za-z0-9_-]{10,64}', pid):
+        return pid
+    return None
+
+def _ytdlp_base():
+    return ["yt-dlp"] if shutil.which("yt-dlp") else [sys.executable, "-m", "yt_dlp"]
+
+def _flat_entries(args, timeout=45):
+    """yt-dlp metadata only (--flat-playlist): never downloads audio.
+    Returns (entries, playlist_title, error_message)."""
+    if not deps_cached().get("yt_dlp"):
+        return None, "", "yt-dlp is not installed on the server, so search/playlists cannot work. Paste a song link or upload a file instead."
+    # Do not queue behind a running search: the waiting client times out
+    # long before its turn, yet its yt-dlp would still run (and threads
+    # pile up unboundedly under repeated taps / a second controller).
+    if not SEARCH_LOCK.acquire(timeout=0.2):
+        return None, "", "Another search or playlist is already running on the server. Wait a few seconds, then try again."
+    try:
+        r = run(_ytdlp_base() + ["--flat-playlist", "--dump-single-json",
+                                 "--no-warnings", "--socket-timeout", "20",
+                                 "--ignore-errors"] + args, timeout=timeout,
+                max_output=8 * 1024 * 1024)  # whole JSON, not just a tail
+    finally:
+        SEARCH_LOCK.release()
+    try:
+        data = json.loads(r.stdout or "")
+    except Exception:
+        data = None
+    if not isinstance(data, dict):
+        return None, "", friendly_ytdlp_error((r.stderr or "") + (r.stdout or ""))
+    entries = data.get("entries")
+    if entries is None and data.get("id"):
+        entries = [data]
+    if not isinstance(entries, list):
+        return None, "", "YouTube returned no songs for that. Check the link/words and try again."
+    title = data.get("title")
+    return entries, title[:200] if isinstance(title, str) else "", None
+
+def _entry_song(e):
+    if not isinstance(e, dict):
+        return None
+    vid = e.get("id")
+    if not (isinstance(vid, str) and re.fullmatch(r'[A-Za-z0-9_-]{11}', vid)):
+        vid = yt_id(e.get("url") or e.get("webpage_url") or "")
+    if not vid:
+        return None
+    if e.get("availability") in ("private", "needs_auth", "premium_only", "subscriber_only"):
+        return None
+    if e.get("is_live") or e.get("live_status") in ("is_live", "is_upcoming"):
+        return None
+    dur = _clamp_duration(e.get("duration"))
+    if MAX_DURATION_S and dur and dur > MAX_DURATION_S:
+        return None
+    title = e.get("title") if isinstance(e.get("title"), str) else ""
+    if title.strip().lower() in ("[private video]", "[deleted video]", ""):
+        return None
+    artist = next((e[k] for k in ("artist", "uploader", "channel")
+                   if isinstance(e.get(k), str) and e[k]), "")
+    return {"id": vid, "url": yt_url(vid), "title": _truncate(title, TITLE_MAX),
+            "artist": _truncate(artist, ARTIST_MAX), "duration": dur}
+
+_search_cache = {}
+def search_youtube(query, limit=8):
+    query = re.sub(r'\s+', ' ', str(query or "")).strip()[:120]
+    if len(query) < 2:
+        return None, "Type at least 2 characters to search."
+    limit = int(_clamp_float(limit, 1, 12, 8))
+    key = (query.lower(), limit)
+    hit = _search_cache.get(key)
+    if hit and time.time() - hit[0] < 300:
+        # Copy: the /search handler stamps "favourite" onto each result,
+        # which used to mutate the cached dicts and go stale/wrong.
+        return [dict(s) for s in hit[1]], None
+    entries, _t, err = _flat_entries(["--playlist-end", str(limit),
+                                      "--", "ytsearch%d:%s" % (limit, query)])
+    if err:
+        return None, err
+    songs, seen = [], set()
+    for e in entries:
+        s = _entry_song(e)
+        if s and s["id"] not in seen:
+            seen.add(s["id"]); songs.append(s)
+    if not songs:
+        return None, "No playable songs found for “%s”. Try different words, or paste a link." % query
+    if len(_search_cache) > 50:
+        _search_cache.clear()
+    _search_cache[key] = (time.time(), [dict(s) for s in songs])
+    return songs, None
+
+def expand_playlist(url):
+    pid = yt_playlist_id(url)
+    if not pid:
+        return None, "", "That does not look like a YouTube playlist link."
+    entries, title, err = _flat_entries(
+        ["--playlist-end", str(PLAYLIST_FETCH_MAX), "--",
+         "https://www.youtube.com/playlist?list=" + pid], timeout=60)
+    if err:
+        return None, "", err
+    songs, seen = [], set()
+    for e in entries:
+        s = _entry_song(e)
+        if s and s["id"] not in seen:
+            seen.add(s["id"]); songs.append(s)
+    if not songs:
+        return None, title, "That playlist has no playable songs (private, live, deleted or too long ones are skipped)."
+    return songs, title, None
+
+_active_procs = set()
+_active_procs_lock = threading.Lock()
+_shutting_down = threading.Event()
+
+def _kill_group(proc, sig):
+    try:
+        os.killpg(proc.pid, sig)
+    except Exception:
+        try:
+            proc.send_signal(sig)
+        except Exception:
+            pass
+
+def terminate_active_procs(sig=signal.SIGTERM):
+    """Restarting the server (tmux kill-session / SIGTERM) used to orphan
+    Demucs/yt-dlp: start_new_session puts them outside the tmux pane's
+    process group, so they kept eating RAM/disk alongside the new server."""
+    with _active_procs_lock:
+        procs = list(_active_procs)
+    for proc in procs:
+        if proc.poll() is None:
+            _kill_group(proc, sig)
+    return len(procs)
+
+def run(cmd, timeout=1800, cancel_check=None, max_output=512 * 1024):
+    """subprocess with timeout + cooperative cancellation. Without this,
+    pressing Next / Play during a download or Demucs left the old job holding
+    JOB_LOCK for up to 30 minutes while the new song waited behind it.
+    Output is drained by reader threads keeping only the last max_output
+    bytes: the old temp-file version let 30 minutes of Demucs/yt-dlp spew
+    grow without bound on disk (or tmpfs RAM). Callers only use the tail,
+    except --dump-single-json, which passes a larger cap."""
+    class R: pass
+    r = R(); r.returncode = -1; r.stdout = ""; r.stderr = ""
+    try:
+        timeout = max(1.0, min(float(timeout), 86400.0))
+    except Exception:
+        timeout = 1800.0
+    try:
+        # stdin DEVNULL: a child prompting on the server's terminal (yt-dlp
+        # overwrite/auth questions) hung until the timeout and ate input.
+        child_env = {k: v for k, v in os.environ.items()
+                     if k not in ("LA_DISCOTECA_PIN",) and "SECRET" not in k
+                     and "TOKEN" not in k and "PASSWORD" not in k}
+        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                start_new_session=True, env=child_env)
+    except Exception as e:
+        r.stderr = str(e); return r
+    with _active_procs_lock:
+        _active_procs.add(proc)
+    tails = {}
+    def drain(stream, key):
+        buf, lock = bytearray(), threading.Lock()
+        tails[key] = (buf, lock)
+        try:
+            while True:
+                chunk = stream.read1(65536)
+                if not chunk:
+                    break
+                with lock:
+                    buf += chunk
+                    if len(buf) > max_output:
+                        del buf[:len(buf) - max_output]
+        except Exception:
+            pass
+        finally:
+            try: stream.close()
+            except Exception: pass
+    readers = [threading.Thread(target=drain, args=(proc.stdout, "out"), daemon=True),
+               threading.Thread(target=drain, args=(proc.stderr, "err"), daemon=True)]
+    try:
+        for t in readers:
+            t.start()
+    except Exception as e:
+        _kill_group(proc, signal.SIGKILL)
+        with _active_procs_lock:
+            _active_procs.discard(proc)
+        r.stderr = "could not start output reader: %s" % e
+        return r
+    cancelled = timed_out = False
+    try:
+        deadline = mono() + timeout
+        while True:
+            rc = proc.poll()
+            if rc is not None:
+                r.returncode = rc
+                break
+            try:
+                cancelled = _shutting_down.is_set() or bool(cancel_check and cancel_check())
+            except Exception:
+                cancelled = _shutting_down.is_set()
+            if cancelled or mono() >= deadline:
+                timed_out = not cancelled
+                _kill_group(proc, signal.SIGTERM)
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+                # Leader exit is not group exit: a grandchild ignoring
+                # SIGTERM would overlap the next job / write into stems
+                # being deleted. SIGKILL the whole group, then wait for
+                # it to actually be empty (bounded).
+                _kill_group(proc, signal.SIGKILL)
+                _grace = mono() + 3
+                while mono() < _grace:
+                    try:
+                        os.killpg(proc.pid, 0)
+                    except Exception:
+                        break
+                    time.sleep(0.1)
+                try:
+                    proc.wait(timeout=2)
+                except Exception:
+                    pass  # D-state zombie: never hang JOB_LOCK on it
+                r.returncode = -2 if cancelled else -1
+                break
+            time.sleep(0.2)
+    finally:
+        with _active_procs_lock:
+            _active_procs.discard(proc)
+    # Readers end at EOF once the process group is gone. A grandchild that
+    # escaped the group and holds the pipe must not hang the caller: take
+    # whatever tail has arrived after a short grace.
+    for t in readers:
+        t.join(timeout=2)
+    def tail(key):
+        buf, lock = tails.get(key, (bytearray(), threading.Lock()))
+        with lock:
+            return bytes(buf).decode("utf-8", "replace")
+    r.stdout, r.stderr = tail("out"), tail("err")
+    if cancelled or timed_out:
+        r.stderr += ("\ncancelled" if cancelled
+                     else "\ntimed out after %ss" % int(timeout))
+    return r
+
+_pot_at = [0.0, False]
+def pot_ok():
+    # /health is polled every 3s by TV + controller; do not ping per poll.
+    if mono() - _pot_at[0] < 15:
+        return _pot_at[1]
+    _pot_at[0] = mono()  # claim first: no health thundering herd
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:4416/ping", timeout=2) as r:
+            _pot_at[1] = r.status == 200
+    except Exception:
+        _pot_at[1] = False
+    _pot_at[0] = mono()
+    return _pot_at[1]
+
+def free_ram_mb():
+    try:
+        with open("/proc/meminfo") as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) // 1024
+    except Exception:
+        pass
+    return 99999
+
+def atomic_write(path, text):
+    # Unique tmp: lyrics + meta writers for the same folder used to share
+    # one .tmp name and could replace each other's half-written file.
+    tmp = path.with_name("%s.%d-%d-%d.tmp" % (path.name, os.getpid(),
+                                              threading.get_ident(), time.time_ns()))
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(text); fh.flush(); os.fsync(fh.fileno())
+        os.replace(tmp, path)
+        try:
+            dfd = os.open(str(path.parent), os.O_RDONLY)
+            try: os.fsync(dfd)
+            finally: os.close(dfd)
+        except Exception:
+            pass
+    finally:
+        tmp.unlink(missing_ok=True)
+
+def atomic_copy(src, dest):
+    """Copy via tmp+replace: a crash/power cut mid-copy must not leave a
+    truncated file that later passes valid_audio (duration > 1s) forever."""
+    tmp = dest.with_name("%s.%d-%d-%d.tmp" % (dest.name, os.getpid(),
+                                              threading.get_ident(), time.time_ns()))
+    try:
+        shutil.copyfile(src, tmp)
+        with open(tmp, 'rb+') as fh: os.fsync(fh.fileno())
+        os.replace(tmp, dest)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+def is_terminal_ytdlp_error(out):
+    """Errors no other player client will fix: retrying them 3x just wastes
+    minutes and draws rate limits. 403/429/format errors are NOT terminal."""
+    o = (out or "").lower()
+    return any(k in o for k in (
+        "private video", "age-restrict", "confirm your age", "members-only",
+        "join this channel", "available in your country", "blocked it in your country",
+        "copyright", "live event will begin", "premieres in", "premiere will begin",
+        "does not pass filter", "video unavailable", "no longer available",
+        "has been removed", "account associated with this video has been terminated"))
+
+def friendly_ytdlp_error(out):
+    o = (out or "").lower()
+    # Specific causes first: age/private errors often also mention 403, and
+    # the old order blamed the PO-token provider for all of them.
+    if "does not pass filter" in o:
+        return ("That looks like a live stream or a very long video (over %d minutes), "
+                "so it was not downloaded. Paste a normal song video instead."
+                % (MAX_DURATION_S // 60 or 60))
+    if "live event will begin" in o or "premieres in" in o or "premiere will begin" in o:
+        return "That is a live stream / premiere that has not started yet. Try again after it finishes, or paste another upload."
+    if "age" in o and ("restrict" in o or "confirm" in o):
+        return "That video is age-restricted and needs a signed-in account. Try another upload of the song."
+    if "private video" in o: return "That video is private, so it cannot be downloaded."
+    if "members-only" in o or "join this channel" in o:
+        return "That video is members-only. Try another upload of the song."
+    if "available in your country" in o or "blocked it in your country" in o:
+        return "That video is blocked in this country. Try another upload of the song."
+    if "copyright" in o:
+        return "That video is blocked for copyright. Try another upload of the song."
+    if "confirm you're not a bot" in o or "confirm you’re not a bot" in o:
+        return ("YouTube is asking the server to prove it is not a bot. Restart the stack "
+                "with start.sh, wait a few minutes, then retry. Cached songs still play.")
+    if "unavailable" in o or "removed" in o or "not available" in o:
+        return "That video is unavailable/removed. Check the link or try another upload."
+    if "403" in o or "forbidden" in o:
+        return ("YouTube blocked the download (403). The PO-token provider may be down "
+                "(health check shows pot), or YouTube wants cookies. Restart the stack with start.sh, then retry.")
+    if "429" in o or "too many requests" in o:
+        return "YouTube rate-limited us (429). Wait a few minutes, then retry. Cached songs still play."
+    if "timed out" in o or "timeout" in o:
+        return "Download timed out - check the server internet connection, then retry."
+    return "Download failed: " + (out or "unknown error")[-300:]
+
+def _keep_ids(extra=()):
+    """Snapshot of cache folders that must survive cleanup. Caller: any
+    thread; takes LOCK itself so queue/song cannot change mid-iteration."""
+    with LOCK:
+        keep = set(extra) | {yt_id(q.get("url") or "") for q in STATE["queue"]}
+        for q in STATE["queue"]:
+            if q.get("local_file"):
+                _p = DATA / "inbox" / Path(str(q["local_file"])).name
+                if _p.is_file(): keep.add(local_sid(_p))
+        if STATE.get("song"):
+            keep.add(STATE["song"].get("id"))  # never delete what TV is playing
+        if STATE.get("_processing_key"):
+            keep.add(STATE["_processing_key"])
+        keep |= set(_lyrics_inflight)  # never evict a folder Whisper is reading
+    with _STREAMS_LOCK:
+        keep |= {sid for sid, n in _STREAMS.items() if n > 0}
+    return keep
+
+def cleanup_cache(keep_ids=(), startup=False):
+    if not _CLEANUP_LOCK.acquire(blocking=False):
+        return  # another scan is already evicting; two scans race rmtree
+    try:
+        _cleanup_cache(keep_ids, startup)
+    finally:
+        _CLEANUP_LOCK.release()
+
+def _cleanup_cache(keep_ids=(), startup=False):
+    """Cap cache size; delete least-recently-played folders first.
+    Folder mtime is touched on every play (see _process_song), so a song
+    replayed weekly is not evicted ahead of a one-off played yesterday.
+    startup=True (after binding, so no other copy is running): leftover
+    .part/.tmp files, Demucs stem dirs and half-finished uploads from a
+    killed server are definitely abandoned and go immediately; during
+    normal running they must be an hour old first, so nothing in flight
+    is touched. Without this sweep a crashed download/separation leaked
+    its partial files until the whole song was evicted."""
+    try:
+        now = time.time()
+        def stale(path):
+            try:
+                return startup or now - path.lstat().st_mtime > 3600
+            except Exception:
+                return False
+        # Abandoned uploads: inbox is staging, not storage. Keep queued ones.
+        inbox = DATA / "inbox"
+        if inbox.is_dir() and not inbox.is_symlink():
+            with LOCK:
+                queued_names = {Path(str(q.get("local_file") or "")).name
+                                for q in STATE["queue"]}
+            for f in inbox.iterdir():
+                try:
+                    if f.name.startswith(".upload-") and f.name.endswith(".tmp"):
+                        if stale(f):
+                            f.unlink(missing_ok=True)
+                            log("inbox cleanup removed partial upload", f.name)
+                    elif f.is_file() and not f.is_symlink() \
+                            and f.name not in queued_names \
+                            and now - f.stat().st_mtime > 7 * 86400:
+                        f.unlink(missing_ok=True); log("inbox cleanup removed", f.name)
+                except Exception:
+                    pass
+        # Only song-cache folders are evictable: anything else someone put
+        # in DATA must never be rmtree'd by a size cap. A symlinked folder
+        # is not ours either (rmtree would refuse it and fail every cleanup).
+        folders = [d for d in DATA.iterdir()
+                   if d.is_dir() and not d.is_symlink() and safe_sid(d.name)]
+        for d in folders:
+            try:
+                for child in list(d.iterdir()):
+                    try:
+                        if not stale(child):
+                            continue
+                        if child.name == "demucs" and child.is_dir() \
+                                and not child.is_symlink():
+                            shutil.rmtree(child, ignore_errors=True)
+                            log("cache cleanup removed stale stems", d.name)
+                        elif (child.is_file() or child.is_symlink()) and (
+                                child.name.endswith((".tmp", ".part", ".ytdl"))
+                                or ".part-" in child.name):
+                            child.unlink(missing_ok=True)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+        for f in DATA.iterdir():
+            if f.name.startswith(".evict-") and f.is_dir() and stale(f):
+                shutil.rmtree(f, ignore_errors=True)
+        for f in DATA.iterdir():  # settings/library atomic-write leftovers
+            try:
+                if f.is_file() and f.name.endswith(".tmp") and stale(f):
+                    f.unlink(missing_ok=True)
+            except Exception:
+                pass
+        def size(d):
+            total = 0
+            for f in d.rglob("*"):
+                try:
+                    if f.is_file() and not f.is_symlink():
+                        total += f.stat().st_size
+                except Exception:
+                    pass  # file vanished mid-scan (streaming/cleanup race)
+            return total
+        sizes = {d.name: size(d) for d in folders}  # scan once, not per eviction
+        total = sum(sizes.values())
+        if total <= CACHE_MAX_BYTES: return
+        def mtime(d):
+            try:
+                return d.stat().st_mtime
+            except Exception:
+                return 0  # vanished mid-scan: evicting it is a no-op
+        for d in sorted(folders, key=mtime):
+            if total <= CACHE_MAX_BYTES: break
+            # Re-check at delete time: a song queued/started while we were
+            # scanning must not be deleted from under the pipeline.
+            # Check + rename atomically under LOCK: process_song/queue set
+            # their keep markers under LOCK, so a song queued/started in
+            # the gap can no longer have its folder deleted under it.
+            # Rename first: new openers then miss cleanly instead of
+            # opening files mid-rmtree.
+            trash = None
+            with LOCK:
+                if d.name in _keep_ids(keep_ids): continue
+                trash = DATA / (".evict-%s-%d" % (d.name, time.time_ns()))
+                try: os.rename(d, trash)
+                except OSError: continue
+            total -= sizes.get(d.name, 0)
+            shutil.rmtree(trash, ignore_errors=True)
+            log("cache cleanup removed", d.name)
+    except Exception as e:
+        log("cache cleanup failed:", e)
+
+def ffprobe_available():
+    return bool(shutil.which("ffprobe"))
+
+def probe_duration(path):
+    if not ffprobe_available():
+        return 0
+    try:
+        r = run(["ffprobe", "-v", "quiet", "-show_entries", "format=duration",
+                 "-of", "csv=p=0", str(path)], timeout=30)
+        if r.returncode != 0:
+            return 0
+        return _clamp_duration(r.stdout.strip())
+    except Exception:
+        return 0
+
+def duration_close(probed, expected):
+    """Truncation check: probed length within 10s or 5% of the metadata
+    duration (whichever is larger). Unknown on either side is NOT close:
+    a failed download/separation must prove itself some other way."""
+    probed, expected = _clamp_duration(probed), _clamp_duration(expected)
+    return bool(probed and expected
+                and abs(probed - expected) <= max(10.0, expected * 0.05))
+
+def _discard_audio(path):
+    try: path.unlink(missing_ok=True)
+    except Exception: pass
+    try: path.with_name(path.name + ".ok").unlink(missing_ok=True)
+    except Exception: pass
+
+def _marker_parts(path):
+    """Read the .ok marker, capped: it should be ~30 bytes, and a corrupt
+    multi-MB marker must not be read whole on every replay."""
+    try:
+        with open(path.with_name(path.name + ".ok"), "rb") as fh:
+            return fh.read(256).decode("utf-8", "replace").split()
+    except Exception:
+        return []
+
+def _write_marker(path, stamp, dur):
+    try:
+        atomic_write(path.with_name(path.name + ".ok"), "%s %.3f" % (stamp, dur))
+    except Exception:
+        pass
+
+def valid_audio(path, min_bytes=2000, write_marker=True):
+    """ffprobe on every replay made cached songs feel slow (original +
+    instrumental = 2 probes). A marker keyed by size+mtime_ns remembers a
+    pass (and the probed duration, for truncation checks); any rewrite
+    changes mtime and forces a re-probe."""
+    try:
+        if not path or not path.is_file(): return False
+        st = path.stat()
+        if st.st_size < min_bytes: return False
+        stamp = "%d-%d" % (st.st_size, st.st_mtime_ns)
+        if _marker_parts(path)[:1] == [stamp]: return True
+        with path.open("rb") as fh: head = fh.read(64)
+        # HTML error page cached as audio (allow BOM/leading whitespace).
+        if head.lstrip(b"\xef\xbb\xbf \t\r\n")[:1] == b"<": return False
+        if not ffprobe_available():
+            # No ffprobe: an existing non-trivial, non-HTML file is treated
+            # as valid rather than discarding the whole cache / every upload.
+            # No .ok marker: once ffprobe appears, the file gets probed.
+            return True
+        dur = probe_duration(path)
+        if dur <= 0: return False
+        if write_marker:
+            _write_marker(path, stamp, dur)
+        return True
+    except Exception:
+        return False
+
+def probed_duration_cached(path):
+    """probe_duration, reusing the duration valid_audio stored in the .ok
+    marker so truncation checks do not re-probe on every replay."""
+    stamp = None
+    try:
+        st = path.stat()
+        stamp = "%d-%d" % (st.st_size, st.st_mtime_ns)
+        parts = _marker_parts(path)
+        if parts[:1] == [stamp] and len(parts) > 1:
+            dur = _clamp_duration(parts[1])
+            if dur:
+                return dur
+    except Exception:
+        stamp = None
+    dur = probe_duration(path)
+    if dur and stamp:
+        _write_marker(path, stamp, dur)
+    return dur
+
+_AUDIO_EXTS = (".mp3", ".m4a", ".opus", ".ogg", ".flac", ".wav", ".webm")
+def find_original(folder):
+    """Deterministic pick: glob order is arbitrary, so a leftover
+    original.webm could shadow the converted original.mp3 forever."""
+    for ext in _AUDIO_EXTS:
+        p = folder / ("original" + ext)
+        if p.is_file(): return p
+    return None
+
+LYRICS_NONE_TTL_S = 2 * 3600
+def _valid_lyrics_data(raw, allow_none=False):
+    """Validate lyrics JSON bytes (already read, capped by the caller)."""
+    try:
+        if len(raw) > 2 * 1024 * 1024:
+            return False  # never hand the TV a multi-MB lyrics payload
+        d = json.loads(raw.decode("utf-8", "replace"))
+        if not isinstance(d, dict):
+            return False
+        lines = d.get("lines")
+        if allow_none and lines == [] and d.get("source") == "none":
+            fetched = _clamp_float(d.get("fetched_at"), 0, 4102444800, 0)
+            return 0 <= time.time() - fetched < LYRICS_NONE_TTL_S
+        def _time_ok(v):
+            return v is None or (isinstance(v, (int, float)) and not isinstance(v, bool)
+                                 and v == v and abs(v) != float("inf") and 0 <= v <= 86400)
+        return isinstance(lines, list) and bool(lines) and len(lines) <= 1000 and all(
+            isinstance(l, dict) and isinstance(l.get("text"), str) and l["text"].strip()
+            and len(l["text"]) <= 1000 and _time_ok(l.get("time")) for l in lines)
+    except Exception:
+        return False
+
+def valid_lyrics_file(path, allow_none=False):
+    """allow_none: a fresh 'no lyrics found' record also counts as done, so
+    replaying an instrumental does not re-run LRCLIB+Whisper every time.
+    It expires, because the first failure may just be a network drop."""
+    try:
+        with open(path, "rb") as fh:
+            return _valid_lyrics_data(fh.read(2 * 1024 * 1024 + 1), allow_none)
+    except Exception:
+        return False
+
+_lyrics_inflight = set()
+def build_lyrics(folder, sid, title, artist, duration, original, local):
+    """Background only: LRCLIB/VTT/Whisper/translation can take minutes and
+    must never delay playback. Serialised so Whisper cannot OOM alongside
+    itself; deduped so replaying/queueing the same song five times does not
+    stack five threads behind the lock re-checking the same file."""
+    with LOCK:
+        if sid in _lyrics_inflight: return
+        _lyrics_inflight.add(sid)
+    try:
+        _build_lyrics(folder, sid, title, artist, duration, original, local)
+    finally:
+        with LOCK: _lyrics_inflight.discard(sid)
+
+def _build_lyrics(folder, sid, title, artist, duration, original, local):
+    with LYRICS_LOCK:
+        # Skipped songs queued behind the lock must not starve the song
+        # actually playing: drop if no longer current/queued/processing.
         with LOCK:
-            STATE["status"] = "processing"; STATE["playing"] = False
-            STATE["message"] = "Starting…"
-        STATE["deps"] = deps()
-        local = job.get("local_file")
-        if local:
-            src = Path(local)
-            if not src.is_file():
-                # allow paths relative to data/inbox
-                cand = DATA / "inbox" / Path(local).name
-                if cand.is_file(): src = cand
-                else: raise RuntimeError("Local file not found: " + str(local))
-            sid = "local-" + re.sub(r'[^A-Za-z0-9]+', '-', src.stem)[:48]
-            title = job.get("title") or src.stem
-            artist, duration = "", 0
-            folder = DATA / sid; folder.mkdir(exist_ok=True)
-            original = folder / ("original" + src.suffix.lower())
-            if not original.exists():
-                shutil.copyfile(src, original)
-        else:
-            url = job.get("url", "")
-            vid = yt_id(url)
-            if not vid:
-                raise RuntimeError("That does not look like a YouTube link.")
-            sid = vid
-            folder = DATA / sid; folder.mkdir(exist_ok=True)
-            meta_file = folder / "meta.json"
-            title, artist, duration = job.get("title") or vid, "", 0
-            original = next((p for p in folder.glob("original.*") if p.suffix in (".mp3", ".m4a", ".wav", ".opus", ".webm", ".ogg")), None)
-            if meta_file.exists():
-                meta = json.loads(meta_file.read_text())
-                title, artist, duration = meta.get("title", title), meta.get("artist", ""), meta.get("duration", 0)
-            if original is None:
-                if not STATE["deps"]["yt_dlp"]:
-                    raise RuntimeError("yt-dlp is not installed on the server. See README (pip install yt-dlp), or upload a local audio file to test.")
-                with LOCK: STATE["message"] = "Preparing…"
-                cmd = [sys.executable, "-m", "yt_dlp", "-x", "--audio-format", "mp3",
-                       "--write-info-json", "--write-auto-subs", "--sub-langs", "en.*,hi.*,es.*",
-                       "--sub-format", "vtt", "-o", str(folder / "original.%(ext)s"), url]
-                if shutil.which("yt-dlp"):
-                    cmd = ["yt-dlp"] + cmd[3:]
-                r = run(cmd, timeout=600)
-                original = next((p for p in folder.glob("original.*")
-                                 if p.suffix in (".mp3", ".m4a", ".wav", ".opus", ".webm")), None)
-                if original is None:
-                    raise RuntimeError("yt-dlp failed: " + (r.stderr or r.stdout)[-400:])
-                info = folder / "original.info.json"
-                if info.exists():
-                    meta = json.loads(info.read_text())
-                    title = meta.get("track") or meta.get("title") or title
-                    artist = meta.get("artist") or meta.get("uploader") or ""
-                    duration = meta.get("duration") or 0
-                    meta_file.write_text(json.dumps({"title": title, "artist": artist, "duration": duration}))
-
-        audio_file = original
-        if karaoke:
-            instrumental = folder / "instrumental.wav"
-            if not instrumental.exists():
-                if not STATE["deps"]["demucs"]:
-                    raise RuntimeError("Demucs is not installed, so vocals cannot be stripped. Install it (README) or use non-karaoke mode.")
-                with LOCK: STATE["message"] = "Preparing… this can take a few minutes"
-                outdir = folder / "demucs"
-                # htdemucs, two-stems, CPU, segmented to limit RAM on 4GB Pi
-                r = run([sys.executable, "-m", "demucs", "--two-stems", "vocals",
-                         "-n", os.environ.get("DEMUCS_MODEL", "htdemucs"),
-                         "--segment", "7", "-o", str(outdir), str(original)], timeout=3600)
-                found = list(outdir.rglob("no_vocals.wav"))
-                if not found:
-                    raise RuntimeError("Demucs failed: " + (r.stderr or "")[-400:])
-                shutil.copyfile(found[0], instrumental)
-            audio_file = instrumental
-
-        lyrics_file = folder / "lyrics.json"
-        if not lyrics_file.exists():
-            with LOCK: STATE["message"] = "Preparing…"
+            _relevant = (sid == (STATE.get("song") or {}).get("id")
+                         or sid == STATE.get("_processing_key")
+                         or sid in _keep_ids())
+        if not _relevant:
+            return
+        try:
+            lyrics_file = folder / "lyrics.json"
+            if lyrics_file.exists() and valid_lyrics_file(lyrics_file, allow_none=True): return
             lines, source = [], "none"
-            # Skip LRCLIB for local uploads (filename titles false-match); Whisper still applies.
             rec = None if local else fetch_lrclib(title, artist, duration)
             if rec and rec.get("syncedLyrics"):
                 lines, source = parse_lrc(rec["syncedLyrics"]), "lrclib-synced"
             elif rec and rec.get("plainLyrics"):
-                lines = [{"time": None, "text": t.strip()} for t in rec["plainLyrics"].splitlines() if t.strip()]
+                lines = [{"time": None, "text": t.strip()[:500]}
+                         for t in rec["plainLyrics"].splitlines() if t.strip()]
                 source = "lrclib-plain"
-            if not lines:
-                vtts = list(folder.glob("*.vtt"))
-                if vtts:
-                    lines, source = parse_vtt(vtts[0]), "youtube-transcript"
-            if not lines and (STATE["deps"]["faster_whisper"] or STATE["deps"]["whisper"]):
-                with LOCK: STATE["message"] = "Preparing…"
-                lines, source = whisper_lines(original), "whisper"
-            lines = enrich_lyrics(lines)
-            lyrics_file.write_text(json.dumps({"source": source, "synced": any(l.get("time") is not None for l in lines),
-                                               "lines": lines}, ensure_ascii=False))
+            if not lines and folder.is_dir():
+                vtts = sorted(folder.glob("*.vtt"),
+                              key=lambda p: (0 if re.search(r'\.(en|hi|es)\.vtt$', p.name) else 1, p.name))
+                for v in vtts:
+                    try: lines = parse_vtt(v)
+                    except Exception: lines = []
+                    if lines: source = "youtube-transcript"; break
+            transient = False
+            if not lines and (STATE["deps"].get("faster_whisper") or STATE["deps"].get("whisper")):
+                dur = duration or probe_duration(original)
+                if not dur:
+                    # Unknown length (probe failed / no ffprobe): Whisper on
+                    # a multi-hour upload would hold LYRICS_LOCK and RAM for
+                    # hours with no timeout. The none record's TTL lets a
+                    # later replay retry once the file can be probed.
+                    log("lyrics: skipping Whisper, unknown duration for", sid)
+                elif dur > WHISPER_MAX_S:
+                    log("lyrics: skipping Whisper for %.0fs song %s" % (dur, sid))
+                elif free_ram_mb() < 1000:
+                    # Demucs may be running for the next song (separate lock):
+                    # loading Whisper alongside it is how a 4GB Pi OOMs.
+                    # Transient: write no none record, retry on next play.
+                    log("lyrics: deferring Whisper, low RAM for", sid)
+                    transient = True
+                else:
+                    lines, source = whisper_lines(original), "whisper"
+                    if not lines:
+                        source = "none"
+            lines = lines[:600]  # a real song is nowhere near this; a hostile
+            # LRCLIB/VTT payload with 100k lines would freeze the TV renderer
+            try: lines = enrich_lyrics(lines)
+            except Exception: pass
+            if folder.is_dir() and (lines or not transient):
+                payload = _dumps(
+                    {"source": source, "synced": any(l.get("time") is not None for l in lines),
+                     "lines": lines, "fetched_at": time.time()})
+                if len(payload.encode("utf-8")) > 1900000:
+                    # Oversize lyrics would 404 forever and rebuild every
+                    # play: strip enrichment, then truncate lines.
+                    for l in lines:
+                        l["transliteration"] = ""; l["translation"] = ""
+                    payload = _dumps({"source": source, "synced": any(
+                        l.get("time") is not None for l in lines),
+                        "lines": lines[:300], "fetched_at": time.time()})
+                atomic_write(lyrics_file, payload)
+                log("lyrics ready", sid, source, len(lines))
+        except Exception as e:
+            log("lyrics build failed", sid, e)
+
+def local_sid(src):
+    """Stem alone collided: song.mp3 and a different song.wav (or a re-upload
+    of a fixed file) shared a folder and the first file played forever."""
+    h = hashlib.sha256()
+    try:
+        with open(src, "rb") as fh:
+            while True:
+                chunk = fh.read(1024 * 1024)
+                if not chunk: break
+                h.update(chunk)
+    except Exception:
+        pass
+    stem = re.sub(r'[^A-Za-z0-9]+', '-', src.stem).strip('-')[:32] or "song"
+    return "local-%s-%s" % (stem, h.hexdigest()[:16])
+
+def _demucs_stamp(original):
+    try:
+        st = original.stat()
+        return {"size": st.st_size, "mtime_ns": st.st_mtime_ns,
+                "model": os.environ.get("DEMUCS_MODEL") or "htdemucs"}
+    except Exception:
+        return {}
+
+def _demucs_recently_failed(folder, original):
+    """Deterministic Demucs failure must not re-run for up to the timeout
+    on every replay. Marker keyed by original stamp+model, 24h TTL."""
+    try:
+        rec = _read_json(folder / "instrumental.failed.json", {})
+        return (isinstance(rec, dict)
+                and rec.get("stamp") == _demucs_stamp(original)
+                and time.time() - float(rec.get("at") or 0) < 86400)
+    except Exception:
+        return False
+
+def _demucs_mark_failed(folder, original):
+    try:
+        atomic_write(folder / "instrumental.failed.json",
+                     _dumps({"stamp": _demucs_stamp(original), "at": time.time()}))
+    except Exception:
+        pass
+
+def require_disk(min_mb, what):
+    try:
+        free = shutil.disk_usage(DATA).free
+    except Exception:
+        return
+    if free < min_mb * 1024 * 1024:
+        raise RuntimeError("Server disk is nearly full (%dMB free), so %s was stopped. "
+                           "Free some space / clear old cached songs, then retry."
+                           % (free // (1024 * 1024), what))
+
+def _read_info_meta(folder):
+    return _read_json(folder / "original.info.json", {})
+
+def _start_thread(target, args=(), delay=None):
+    """Start a daemon thread/Timer, returning False instead of raising.
+    Thread creation can fail under resource pressure; the old code let that
+    exception escape after STATE was already set to 'processing' with the
+    queue popped, wedging playback until a manual Play/Next."""
+    try:
+        t = (threading.Timer(delay, target, args=args) if delay is not None
+             else threading.Thread(target=target, args=args, daemon=True))
+        t.daemon = True
+        t.start()
+        return True
+    except Exception as e:
+        log("could not start thread:", e)
+        return False
+
+def process_song(job):
+    # A superseded job must abandon while WAITING, not queue a thread
+    # behind a 30-minute Demucs run: repeated Play presses otherwise pile
+    # up unbounded threads that each wake, check stale, and only then die.
+    seq = job.get("_seq")
+    while not JOB_LOCK.acquire(timeout=0.5):
+        with LOCK:
+            if seq is not None and seq != STATE["job_seq"]:
+                return
+    try:
+        _process_song(job)
+    finally:
+        JOB_LOCK.release()
+def _process_song(job):
+    """job: {url|local_file, karaoke, title?} Runs in background thread."""
+    karaoke = job.get("karaoke", True)
+    seq = job.get("_seq")
+    def stale():
+        if _shutting_down.is_set():
+            return True
+        with LOCK: return seq is not None and seq != STATE["job_seq"]
+    try:
+        with LOCK:
+            if stale():
+                return
+            STATE["status"] = "processing"; STATE["playing"] = False
+            STATE["message"] = "Starting…"
+            STATE["_processing_key"] = job.get("_key")
+        STATE["deps"] = deps_cached()
+        local = job.get("local_file") if isinstance(job.get("local_file"), str) else None
+        job_title = _truncate(job.get("title"), TITLE_MAX) or None
+        if local:
+            inbox = (DATA / "inbox").resolve()
+            src = (inbox / Path(str(local)).name).resolve()
+            if src.parent != inbox or not src.is_file():
+                raise RuntimeError("Local file not found in the upload inbox.")
+            if src.suffix.lower() not in _AUDIO_EXTS:
+                # Uploads are suffix-checked, but never trust the inbox
+                # contents alone: a stray file there must not be served.
+                raise RuntimeError("That uploaded file is not an audio file the server accepts.")
+            sid = local_sid(src)
+            title = job_title or _truncate(src.stem, TITLE_MAX) or "Uploaded song"
+            artist, duration = "", 0
+            folder = DATA / sid; folder.mkdir(exist_ok=True)
+            original = folder / ("original" + src.suffix.lower())
+            if not original.exists() or not valid_audio(original):
+                if not valid_audio(src, write_marker=False):
+                    # Keep the inbox file: it is the only copy, and deleting
+                    # it here would make a bad/truncated upload unrecoverable.
+                    raise RuntimeError("That uploaded file does not look like playable audio. "
+                                       "Upload a complete .mp3/.m4a/.wav/.opus/.ogg/.flac file.")
+                # Copy is tmp+replace alongside any old copy: budget 2x size.
+                require_disk(int(src.stat().st_size * 2 / (1024 * 1024)) + 100,
+                             "copying the uploaded song")
+                atomic_copy(src, original)
+            if not valid_audio(original):
+                _discard_audio(original)
+                raise RuntimeError("The uploaded song could not be stored as playable audio; "
+                                   "the upload was kept in the inbox. Try uploading it again.")
+            duration = probed_duration_cached(original)
+            # Inbox copy is redundant only once the cached copy is proven
+            # valid (above), and unless the same file is queued again.
+            with LOCK:
+                still_queued = any(Path(str(q.get("local_file") or "")).name == src.name
+                                   for q in STATE["queue"])
+            if not still_queued:
+                src.unlink(missing_ok=True)
+        else:
+            url = job.get("url", "")
+            vid = yt_id(url)
+            if not vid:
+                raise RuntimeError(yt_reject_reason(url) or "That does not look like a YouTube link.")
+            sid = vid
+            folder = DATA / sid; folder.mkdir(exist_ok=True)
+            meta_file = folder / "meta.json"
+            title, artist, duration = job_title or vid, "", 0
+            original = find_original(folder)
+            if original is not None and not valid_audio(original):
+                log("discarding invalid cached audio", original); _discard_audio(original); original = None
+            meta_ok = False
+            if meta_file.exists():
+                # Capped read: a corrupt multi-GB meta.json must not OOM.
+                meta = _read_json(meta_file, {})
+                if meta:
+                    meta_ok = True
+                    # A string/NaN duration here used to crash/poison /state.
+                    title = _truncate(meta.get("title"), TITLE_MAX) or title
+                    artist = _truncate(meta.get("artist"), ARTIST_MAX)
+                    duration = _clamp_duration(meta.get("duration"))
+                else:
+                    meta_file.unlink(missing_ok=True)  # corrupt cache: regenerate
+                    duration = 0
+            if original is not None and duration and ffprobe_available() \
+                    and not duration_close(probed_duration_cached(original), duration):
+                # Cached by an older version from a truncated download: it
+                # passes valid_audio (>0s) but is far shorter than the song.
+                log("discarding truncated cached audio", original)
+                _discard_audio(original); original = None
+            if original is None:
+                if not STATE["deps"]["yt_dlp"]:
+                    raise RuntimeError("yt-dlp is not installed on the server. See README (pip install yt-dlp), or upload a local audio file to test.")
+                if not pot_ok():
+                    log("warning: PO-token provider not responding on :4416 - YouTube may 403")
+                # --max-filesize 300M plus the mp3 conversion temp alongside.
+                require_disk(600, "the download")
+                base = ["yt-dlp"] if shutil.which("yt-dlp") else [sys.executable, "-m", "yt_dlp"]
+                # !is_live: a live stream otherwise downloads until the 600s
+                # timeout, three attempts in a row. Duration cap likewise.
+                match = "!is_live" + (" & duration <= %d" % MAX_DURATION_S if MAX_DURATION_S else "")
+                common = ["-f", "bestaudio/best", "-x", "--audio-format", "mp3", "--write-info-json",
+                          "--match-filter", match, "--max-filesize", "300M",
+                          "--retries", "3", "--fragment-retries", "3",
+                          "--socket-timeout", "30", "--no-warnings", "--no-playlist",
+                          "-o", str(folder / "original.%(ext)s"), "--", yt_url(vid)]
+                attempts = [[], ["--extractor-args", "youtube:player_client=android_vr,web_safari,tv"],
+                            ["--extractor-args", "youtube:player_client=ios,mweb"]]
+                r = None
+                for i, extra in enumerate(attempts):
+                    if stale(): return
+                    with LOCK: STATE["message"] = "Downloading…" if i == 0 else "Download hit a snag, retrying another way…"
+                    for part in folder.glob("*.part"): part.unlink(missing_ok=True)
+                    r = run(base + extra + common, timeout=600, cancel_check=stale)
+                    if stale(): return
+                    original = find_original(folder)
+                    if original is not None:
+                        # A nonzero yt-dlp exit can still leave a truncated
+                        # original.mp3 that passes valid_audio and would be
+                        # cached forever. Accept only a clean exit, or a
+                        # probed length matching the metadata duration.
+                        meta_dur = _clamp_duration(_read_info_meta(folder).get("duration")) or duration
+                        if valid_audio(original) and (r.returncode == 0
+                                or duration_close(probed_duration_cached(original), meta_dur)):
+                            break
+                        log("discarding incomplete download (rc=%s)" % r.returncode, original)
+                        _discard_audio(original); original = None
+                    log("yt-dlp attempt", i + 1, "failed:", (r.stderr or "")[-200:])
+                    if is_terminal_ytdlp_error((r.stderr or "") + (r.stdout or "")):
+                        break  # age/private/live/upcoming: other clients won't fix it
+                if original is None:
+                    raise RuntimeError(friendly_ytdlp_error((r.stderr or "") + (r.stdout or "")))
+                # Subtitles are optional: separate best-effort pass, native tracks
+                # first (auto-translated tracks draw 429s), failure never blocks audio.
+                if not stale():
+                    try:
+                        run(base + ["--skip-download", "--write-subs", "--write-auto-subs",
+                                    "--sub-langs", "en,hi,es", "--sub-format", "vtt",
+                                    "--ignore-errors", "--no-warnings", "--socket-timeout", "20",
+                                    "-o", str(folder / "original.%(ext)s"), "--", yt_url(vid)],
+                            timeout=120, cancel_check=stale)
+                    except Exception:
+                        pass
+                if (folder / "original.info.json").exists():
+                    meta = _read_info_meta(folder)
+                    title = _truncate(next((meta[k] for k in ("track", "title")
+                                  if isinstance(meta.get(k), str) and meta[k]), title), TITLE_MAX) or title
+                    artist = _truncate(next((meta[k] for k in ("artist", "uploader")
+                                   if isinstance(meta.get(k), str) and meta[k]), ""), ARTIST_MAX)
+                    # Probed length wins over metadata: if YouTube's stated
+                    # duration disagrees with the actual audio by more than
+                    # the truncation tolerance, storing the metadata value
+                    # made every replay discard + re-download the song.
+                    duration = probed_duration_cached(original) \
+                        or _clamp_duration(meta.get("duration")) or duration
+                    atomic_write(meta_file, _dumps({"title": title, "artist": artist,
+                                                    "duration": duration}))
+                    meta_ok = True
 
         if stale(): return
-        song = {"id": sid, "title": title, "artist": artist, "duration": duration,
-                "karaoke": karaoke,
-                "audio_url": "/audio/" + sid + ("?mode=karaoke" if karaoke else "?mode=original"),
-                "lyrics_url": "/lyrics/" + sid}
+        # Actual audio length is authoritative for playback/watchdog and for
+        # the instrumental truncation check; metadata is only a fallback.
+        # (Marker-cached, so this is not an ffprobe per replay.)
+        duration = probed_duration_cached(original) or _clamp_duration(duration)
+        title = _truncate(title, TITLE_MAX) or sid
+        artist = _truncate(artist, ARTIST_MAX)
+        if not local and not meta_ok:
+            # Cached audio with missing/corrupt meta: regenerate it now, or
+            # every replay shows the video id as the title forever.
+            try:
+                atomic_write(meta_file, _dumps({"title": title, "artist": artist,
+                                                "duration": duration}))
+            except Exception:
+                pass
+        audio_file = original
+        karaoke_note = ""
+        if karaoke:
+            instrumental = folder / "instrumental.wav"
+            if instrumental.exists() and (not valid_audio(instrumental)
+                    or (duration and ffprobe_available()
+                        and not duration_close(probed_duration_cached(instrumental), duration))):
+                log("discarding invalid/truncated cached instrumental", sid)
+                _discard_audio(instrumental)
+            if not instrumental.exists():
+                if not duration or duration > DEMUCS_MAX_S:
+                    karaoke_note = ("Vocals NOT stripped: song length unknown or over %d minutes. "
+                                    "Playing original." % (DEMUCS_MAX_S // 60))
+                elif not STATE["deps"]["demucs"]:
+                    karaoke_note = "Vocals NOT stripped: Demucs is not installed on the server. Playing original."
+                elif _demucs_recently_failed(folder, original):
+                    karaoke_note = ("Vocals NOT stripped: separation failed recently for this "
+                                    "song, playing original (retries after a day).")
+                elif free_ram_mb() < 1200:
+                    karaoke_note = "Vocals NOT stripped: server low on RAM (%dMB free). Playing original." % free_ram_mb()
+                else:
+                    with LOCK: STATE["message"] = "Stripping vocals… this can take a few minutes"
+                    outdir = folder / "demucs"
+                    # Clean first: a stale no_vocals.wav from a crashed run
+                    # (or an older model) must not be accepted as this run's
+                    # output when this run fails.
+                    shutil.rmtree(outdir, ignore_errors=True)
+                    # htdemucs, two-stems, CPU, segmented to limit RAM on 4GB Pi.
+                    # WAV stems are ~10MB/min: check disk before, not mid-write.
+                    # Budget from file size too: unknown duration + a big
+                    # low-bitrate upload otherwise under-budgets badly.
+                    try:
+                        src_mb = original.stat().st_size / (1024 * 1024)
+                    except Exception:
+                        src_mb = 0
+                    try:
+                        require_disk(int(300 + max((duration or 300) * 0.4,
+                                                   src_mb * 10)), "vocal stripping")
+                    except RuntimeError as e:
+                        karaoke_note = "Vocals NOT stripped: %s Playing original." % e
+                        r = None
+                    else:
+                        r = run([sys.executable, "-m", "demucs", "--two-stems", "vocals",
+                                 "-n", os.environ.get("DEMUCS_MODEL") or "htdemucs",
+                                 "--segment", "7", "-o", str(outdir), str(original)],
+                                timeout=DEMUCS_TIMEOUT_S,
+                                cancel_check=stale)
+                    if stale():
+                        shutil.rmtree(outdir, ignore_errors=True)
+                        return
+                    # Same truncation rule as downloads: a killed/timed-out
+                    # Demucs can leave a partial no_vocals.wav. Cache it only
+                    # on a clean exit or a length matching the original.
+                    found = []
+                    if r is not None and outdir.is_dir():
+                        for f in outdir.rglob("no_vocals.wav"):
+                            if valid_audio(f) and (r.returncode == 0
+                                    or duration_close(probed_duration_cached(f), duration)):
+                                found.append(f)
+                    if found:
+                        (folder / "instrumental.failed.json").unlink(missing_ok=True)
+                        atomic_copy(found[0], instrumental)
+                        if not valid_audio(instrumental):
+                            _discard_audio(instrumental)
+                            karaoke_note = "Vocals NOT stripped: separation produced invalid audio. Playing original."
+                    elif r is not None:
+                        _demucs_mark_failed(folder, original)
+                        log("demucs failed:", (r.stderr or "")[-300:])
+                        karaoke_note = "Vocals NOT stripped: separation failed/timed out. Playing original."
+                    # Stems are big; keep only the instrumental. The failure
+                    # path used to leave partial stems behind forever.
+                    shutil.rmtree(outdir, ignore_errors=True)
+            if instrumental.exists():
+                audio_file = instrumental
+            else:
+                karaoke = False  # audio_url must point at original, not missing instrumental
+
+        if stale(): return
+        lyrics_file = folder / "lyrics.json"
+        if lyrics_file.exists() and not valid_lyrics_file(lyrics_file, allow_none=True):
+            lyrics_file.unlink(missing_ok=True)
+        if not lyrics_file.exists():
+            # Lyrics are optional: failing to spawn their thread must not
+            # fail the song itself.
+            _start_thread(build_lyrics,
+                          args=(folder, sid, title, artist, duration, original, local))
+
+        if stale(): return
+        try: os.utime(folder, None)  # LRU: replayed songs survive cleanup
+        except Exception: pass
+        keep = {sid}
         with LOCK:
+            queued = list(STATE["queue"])  # snapshot: handlers mutate under LOCK
+        for q in queued:
+            keep.add(yt_id(q.get("url") or ""))
+            if q.get("local_file"):
+                p = DATA / "inbox" / Path(str(q["local_file"])).name
+                if p.is_file():
+                    keep.add(local_sid(p))
+        cleanup_cache(keep_ids=keep)
+        with LOCK:
+            if stale():
+                return
+            STATE["_play_seq"] += 1
+            instance = STATE["_play_seq"]
+            # v=<instance>: replaying the same song changes the TV's song key,
+            # so it reloads even if the load command was overwritten in the
+            # single command slot before the TV polled (volume/pause race).
+            song = {"id": sid, "title": title, "artist": artist, "duration": duration,
+                    "karaoke": karaoke, "instance": instance,
+                    "audio_url": "/audio/" + sid + ("?mode=karaoke" if karaoke else "?mode=original")
+                                 + "&v=%d" % instance,
+                    "lyrics_url": "/lyrics/" + sid}
             STATE["song"] = song; STATE["status"] = "playing"; STATE["playing"] = True
-            STATE["position"] = 0.0; STATE["position_at"] = time.time()
-            STATE["message"] = ""
+            STATE["position"] = 0.0; STATE["position_at"] = mono()
+            STATE["_song_started_mono"] = mono()
+            STATE["_pos_frozen"] = _tv_stale()
+            STATE["_processing_key"] = None
+            STATE["message"] = karaoke_note
+            STATE["failures"] = 0
             set_command("load", song)
+            record_history(song)  # RLock: safe under LOCK; local files skipped
     except Exception as e:
         if stale(): return
+        log("job failed:", e)
         with LOCK:
-            STATE["status"] = "error"; STATE["playing"] = False; STATE["message"] = str(e)
+            # Re-check inside LOCK: a newer Play may have reserved its job
+            # between the check above and acquiring LOCK, and this stale
+            # error must not overwrite the new job's processing state.
+            if stale():
+                return
+            STATE["status"] = "error"; STATE["playing"] = False; STATE["message"] = str(e)[:500]
+            STATE["_processing_key"] = None
+            STATE["failures"] = STATE.get("failures", 0) + 1
+            skip = bool(STATE["queue"]) and STATE["failures"] <= 3
+            err_seq = STATE["job_seq"]
+        if skip:
+            with LOCK: STATE["message"] = str(e)[:500] + " Skipping to next queued song…"
+            # Only skip for THIS failure: a newer job/error must not be
+            # advanced by a stale timer.
+            # Atomic re-check inside advance_queue: checking here then
+            # advancing after releasing LOCK let a user's new Play land in
+            # between and get cancelled by this stale timer.
+            if not _start_thread(lambda: advance_queue(expected_error_seq=err_seq),
+                                 delay=3):
+                log("could not schedule skip-to-next; queue waits for Next")
+
+def job_key(job):
+    return yt_id(job.get("url") or "") or (Path(str(job["local_file"])).name
+                                           if job.get("local_file") else None)
+
+def _reserve_job(job):
+    """Assign seq/key. Caller MUST hold LOCK. Reserving at pop time (not
+    after releasing LOCK) closes the race where two advances popped A then
+    B, but B reserved first and A ended up playing after B."""
+    STATE["job_seq"] += 1
+    job = dict(job); job["_seq"] = STATE["job_seq"]; job["_key"] = job_key(job)
+    STATE["_processing_key"] = job["_key"]
+    STATE["_processing_karaoke"] = job.get("karaoke", True) is not False
+    return job
 
 def start_job(job):
     with LOCK:
-        STATE["job_seq"] += 1
-        job = dict(job); job["_seq"] = STATE["job_seq"]
-    threading.Thread(target=process_song, args=(job,), daemon=True).start()
+        job = _reserve_job(job)
+    if not _start_thread(process_song, args=(job,)):
+        with LOCK:
+            if STATE["job_seq"] == job["_seq"] and STATE["status"] == "processing":
+                STATE["status"] = "error"; STATE["playing"] = False
+                STATE["_processing_key"] = None
+                STATE["message"] = ("The server could not start preparing that song "
+                                    "(out of threads/memory?). Press Play or Next to retry.")
+        return False
+    return True
 
-def advance_queue(expected_id=None):
+def advance_queue(expected_id=None, expected_instance=None, reset_failures=False,
+                  expected_error_seq=None):
+    nxt = None
     with LOCK:
+        if expected_error_seq is not None and \
+                (STATE["status"] != "error" or STATE["job_seq"] != expected_error_seq):
+            return
         if expected_id and (not STATE["song"] or STATE["song"].get("id") != expected_id):
             return
+        if expected_instance is not None and STATE["song"] \
+                and STATE["song"].get("instance") != expected_instance:
+            return
+        if expected_id and STATE["song"]:
+            # Duplicate/stale /ended (Funnel retry) for the previous play of
+            # the SAME song must not kill the replay seconds in. A real end
+            # is near the duration; an early report for a just-started song
+            # is not. (Old TV clients send only id; instance is for newer.)
+            dur = _clamp_duration(STATE["song"].get("duration"))
+            age = mono() - (STATE.get("_song_started_mono") or 0)
+            if dur > 30 and age < 25 and now_pos() < min(dur - 10, dur * 0.5):
+                log("ignoring stale /ended for", expected_id)
+                return
+        if expected_id and STATE["status"] not in ("playing", "paused"):
+            return  # stale /ended while processing/idle/error: not ours to advance
         if STATE["status"] == "processing":
             if expected_id: return
             STATE["job_seq"] += 1  # manual Next cancels the processing job
-        STATE["status"] = "processing"
+            STATE["_processing_key"] = None
+        if reset_failures:
+            STATE["failures"] = 0
         nxt = STATE["queue"].pop(0) if STATE["queue"] else None
-    if nxt:
-        start_job(nxt)
-    else:
-        with LOCK:
+        if nxt:
+            STATE["status"] = "processing"
+            nxt = _reserve_job(nxt)  # seq assigned in pop order, under LOCK
+        else:
+            # Go idle in the same critical section: the old code released
+            # LOCK first, so a Play landing in between was overwritten idle.
             STATE["status"] = "idle"; STATE["playing"] = False; STATE["song"] = None
-            STATE["message"] = ""
+            STATE["message"] = ""; STATE["_pos_frozen"] = False
+            STATE["_processing_key"] = None
             set_command("stop")
+    if nxt and not _start_thread(process_song, args=(nxt,)):
+        with LOCK:
+            # Put the song back: it was popped but never started, and a
+            # stuck 'processing' state would wedge the queue. A newer Play
+            # (different seq) owns the state now, so leave it alone then.
+            if STATE["job_seq"] == nxt["_seq"] and STATE["status"] == "processing":
+                STATE["queue"].insert(0, nxt)
+                STATE["status"] = "error"; STATE["playing"] = False
+                STATE["_processing_key"] = None
+                STATE["message"] = ("The server could not start the next song "
+                                    "(out of threads/memory?). Press Next to retry.")
+
+def _watchdog_tick(tracker, now=None):
+    """One watchdog check. If the TV never sends /ended (crash, Funnel drop
+    at the exact end, audio element wedged), a song used to sit in
+    'playing' forever and the queue never moved. Advance/stop when the
+    authoritative position runs past duration+grace, or when the position
+    has been frozen (TV not reporting) for WATCHDOG_FROZEN_S. Acts at most
+    once a minute per song instance, so a refused advance cannot loop."""
+    now = mono() if now is None else now
+    action = None
+    with LOCK:
+        song = STATE.get("song")
+        if STATE["status"] != "playing" or not STATE["playing"] or not song:
+            tracker["frozen_key"] = None
+            return False
+        instance = song.get("instance")
+        if tracker.get("acted_instance") == instance and now < tracker.get("retry_at", 0):
+            return False
+        pos = now_pos()
+        dur = _clamp_duration(song.get("duration")) or \
+            _clamp_duration((STATE.get("tv") or {}).get("duration"))
+        reason = None
+        tv = STATE.get("tv") or {}
+        tv_pos = _clamp_float(tv.get("position"), 0, 86400, 0)
+        tv_fresh = bool(STATE.get("_tv_seen_mono")) and \
+            mono() - STATE["_tv_seen_mono"] <= TV_STALE_S
+        if dur and pos > dur + WATCHDOG_END_GRACE_S and not (
+                tv_fresh and tv_pos < dur - 2):
+            # Clock says over, but TV freshly reports well before the end
+            # (buffering/seek drift): trust the TV, do not cut the song.
+            reason = "position %.1fs past duration %.1fs" % (pos, dur)
+        elif tv_fresh and STATE["playing"]:
+            # TV alive but its position never moves (wedged audio element):
+            # _pos_frozen never sets because reports keep arriving.
+            key = (instance, round(tv_pos, 2))
+            if tracker.get("tv_key") != key:
+                tracker["tv_key"] = key; tracker["tv_since"] = now
+            elif now - tracker.get("tv_since", now) >= 180:
+                reason = "TV position stuck at %.1fs for 180s" % tv_pos
+        elif STATE.get("_pos_frozen"):
+            key = (instance, round(_clamp_float(STATE["position"], 0, 86400, 0), 2))
+            if tracker.get("frozen_key") != key:
+                tracker["frozen_key"] = key
+                tracker["frozen_since"] = now
+            elif now - tracker.get("frozen_since", now) >= min(WATCHDOG_FROZEN_S, max(60, (dur-pos if dur else WATCHDOG_FROZEN_S) + WATCHDOG_END_GRACE_S)):
+                reason = "position frozen for %ds (TV not reporting)" % WATCHDOG_FROZEN_S
+        else:
+            tracker["frozen_key"] = None
+        if not reason:
+            return False
+        tracker["acted_instance"] = instance
+        tracker["retry_at"] = now + 60
+        tracker["frozen_key"] = None
+        action = (song.get("id"), instance, reason)
+    log("watchdog: advancing/stopping", action[0], "-", action[2])
+    advance_queue(expected_id=action[0], expected_instance=action[1])
+    return True
+
+def _watchdog_loop():
+    tracker = {}
+    while True:
+        time.sleep(WATCHDOG_INTERVAL_S)
+        try:
+            _watchdog_tick(tracker)
+        except Exception as e:
+            log("watchdog failed:", e)
 
 # ---------------- HTTP ----------------
+_pin_failures = {}  # client ip -> [(mono, sha256(given)[:16]), ...] wrong PINs
+_pin_lock = threading.Lock()
+_upload_reserved = [0]  # bytes reserved by in-flight uploads (quota race guard)
+_upload_lock = threading.Lock()
+
 def safe_sid(sid):
-    return sid if re.fullmatch(r'[A-Za-z0-9._-]+', sid or "") and ".." not in sid else None
+    return sid if sid and sid != 'inbox' and (re.fullmatch(r'[A-Za-z0-9_-]{11}', sid) or re.fullmatch(r'local-[A-Za-z0-9-]+', sid)) else None
 
 class Handler(BaseHTTPRequestHandler):
+    # Inactivity timeout: a half-open Funnel connection must not pin a
+    # thread + file handle forever. Streaming writes reset it per chunk.
+    timeout = 20  # per-recv stall; absolute deadlines below stop trickle
     def log_message(self, *a): pass
+    def setup(self):
+        super().setup()
+        self._headers_done = False
+        self._hdr_timer = threading.Timer(HEADER_DEADLINE_S, self._kill_slow_headers)
+        self._hdr_timer.daemon = True; self._hdr_timer.start()
+    def _kill_slow_headers(self):
+        if not self._headers_done:
+            try: self.connection.shutdown(socket.SHUT_RDWR)
+            except Exception: pass
+    def finish(self):
+        try: self._hdr_timer.cancel()
+        except Exception: pass
+        super().finish()
+    def parse_request(self):
+        # Slowloris: socket timeout resets on every trickled byte, so a
+        # 1-byte/19s client held a slot forever. Cap total header time
+        # and header count/size via a shrinking socket timeout.
+        ok = super().parse_request()
+        self._headers_done = True; self._hdr_timer.cancel()
+        try: self.connection.settimeout(60)
+        except Exception: pass
+        if not ok:
+            return False
+        if len(self.headers.get_all("Host") or []) != 1:
+            self.send_error(421, "bad host"); return False
+        if len(self.headers) > 64 or sum(len(k) + len(v) for k, v in self.headers.items()) > 65536:
+            self.send_error(431, "headers too large"); return False
+        if not _host_allowed(self.headers.get("Host", "")):
+            # DNS rebinding: hostile name -> this IP. Refuse before routing.
+            body = b'{"error": "host not allowed"}'
+            try:
+                self.wfile.write(b"HTTP/1.1 421 Misdirected Request\r\n"
+                                 b"Content-Type: application/json\r\n"
+                                 b"X-Content-Type-Options: nosniff\r\n"
+                                 b"Content-Length: %d\r\n\r\n" % len(body) + body)
+            except Exception: pass
+            return False
+        return True
     def _cors(self):
         origin = self.headers.get("Origin", "")
         if origin == PAGES_ORIGIN or re.fullmatch(r'http://(localhost|127\.0\.0\.1)(:\d+)?', origin or ""):
             self.send_header("Access-Control-Allow-Origin", origin)
             self.send_header("Vary", "Origin")
-        else:
-            self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Filename")
+        elif origin:
+            self.send_header("Access-Control-Allow-Origin", PAGES_ORIGIN)
+            self.send_header("Vary", "Origin")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Filename, X-Discoteca-Pin")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        # Chrome Private Network Access: public (Pages) -> private (LAN) preflight.
-        self.send_header("Access-Control-Allow-Private-Network", "true")
+        # Chrome Private Network Access: only grant when an allowed origin
+        # actually asked. Blanket-true let any site probe the LAN server.
+        if (origin == PAGES_ORIGIN or re.fullmatch(
+                r'http://(localhost|127\.0\.0\.1)(:\d+)?', origin or "")) and \
+                (self.headers.get("Access-Control-Request-Private-Network") or "").lower() == "true":
+            self.send_header("Access-Control-Allow-Private-Network", "true")
         self.send_header("Access-Control-Max-Age", "86400")
-    def _send(self, code, body, ctype="application/json"):
+    def _send(self, code, body, ctype="application/json", cache="no-store",
+              extra_headers=None):
         if isinstance(body, (dict, list)):
-            body = json.dumps(body, ensure_ascii=False).encode()
+            body = _dumps(body).encode()
         elif isinstance(body, str):
             body = body.encode()
+        self._responded = True
         self.send_response(code)
+        # nosniff: an uploaded polyglot must not sniff as HTML on this origin
+        # (the fallback controller + its stored PIN live here).
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
+        # State/health must never be served stale by a browser/Funnel cache;
+        # lyrics revalidate via ETag instead (see do_GET).
+        if cache: self.send_header("Cache-Control", cache)
+        for k, v in (extra_headers or {}).items():
+            self.send_header(k, str(v))
         self._cors()
         self.end_headers()
-        self.wfile.write(body)
+        if getattr(self, "_head_only", False): return
+        try: self.wfile.write(body)
+        except OSError: pass
+    def do_HEAD(self):
+        self._head_only = True
+        try: self.do_GET()
+        finally: self._head_only = False
+    def _guarded(self, fn):
+        # Any handler bug used to drop the connection with a traceback, and
+        # the UIs reported that as "cannot reach the server" -- the wrong
+        # fix-it message. Answer a clean 500 JSON instead (unless a partial
+        # response already went out, e.g. mid-audio-stream).
+        self._responded = False
+        try:
+            fn()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as e:
+            # Path only, never the query: /audio and the controller link may
+            # carry ?pin=, which must not land in the server log.
+            log("handler error:", self.command,
+                urllib.parse.urlparse(self.path).path, repr(e))
+            if not getattr(self, "_responded", False):
+                try:
+                    self._send(500, {"error": "server error - restart the server on the Chromebook if this repeats"})
+                except Exception:
+                    pass
     def do_OPTIONS(self): self._send(204, b"")
+    def _method_not_allowed(self):
+        self._send(405, {"error": "method not allowed"},
+                   extra_headers={"Allow": "GET, HEAD, POST, OPTIONS"})
+    # BaseHTTPRequestHandler's default 501 is an HTML page with no CORS or
+    # nosniff headers; answer like the rest of the API instead.
+    do_PUT = do_DELETE = do_PATCH = do_TRACE = do_CONNECT = _method_not_allowed
+    def _framing_error(self):
+        """Chunked bodies and duplicate Content-Length are not parsed by
+        this server: a chunked POST used to read as an empty body and still
+        execute e.g. /next. Reject the framing outright."""
+        if self.headers.get("Transfer-Encoding"):
+            return True
+        try:
+            return len(self.headers.get_all("Content-Length") or []) > 1
+        except Exception:
+            return True
     def _json_body(self):
-        n = int(self.headers.get("Content-Length") or 0)
+        """Parsed JSON object, {} for an empty body, None for anything
+        malformed/oversized/non-object. Malformed used to become {} and
+        still execute e.g. /next."""
+        if self._framing_error():
+            return None
+        raw_n = (self.headers.get("Content-Length") or "0").strip()
+        if len(raw_n) > 12:
+            return None
+        try: n = int(raw_n)
+        except Exception: return None
+        if n < 0 or n > 1024 * 1024: return None
         if not n: return {}
-        try: return json.loads(self.rfile.read(n).decode("utf-8", "replace"))
-        except Exception: return {}
+        try:
+            # Absolute body deadline: trickled JSON cannot pin the slot.
+            deadline = mono() + BODY_DEADLINE_S; chunks = []; got = 0
+            while got < n:
+                left = deadline - mono()
+                if left <= 0: return None
+                self.connection.settimeout(max(1.0, min(self.timeout, left)))
+                chunk = self.rfile.read1(min(65536, n - got))
+                if not chunk: return None
+                chunks.append(chunk); got += len(chunk)
+            self.connection.settimeout(self.timeout)
+            data = json.loads(b"".join(chunks).decode("utf-8", "replace"))
+            return data if isinstance(data, dict) else None
+        except Exception: return None
 
-    def do_GET(self):
+    def _require_json(self):
+        """State-changing POSTs must be application/json. That forces a CORS
+        preflight cross-origin, so a random website cannot drive playback
+        with a simple text/plain request when no PIN is set. Both UIs send
+        JSON for every POST except /upload (raw file body, X-Filename)."""
+        ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if ctype == "application/json" or ctype.endswith("+json"):
+            return False
+        self._send(415, {"error": "expected Content-Type: application/json"})
+        return True
+
+    def _given_pin(self, path=""):
+        given = self.headers.get("X-Discoteca-Pin", "")
+        if not given and (path in ("/", "/index.html", "/controller.html", "/tv", "/tv.html")
+                          or path.startswith("/audio/")):
+            # ?pin= only where a header cannot go: the audio element, and
+            # the documented LAN controller link. Accepting it on every API
+            # endpoint put the PIN in URLs (history/logs/referers) for no
+            # benefit -- both UIs send the header everywhere else.
+            given = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get("pin", [""])[0]
+        return given or ""
+    def _pin_gate(self, path=""):
+        if not PIN: return False
+        given = self._given_pin(path)
+        ip = self.client_address[0] if self.client_address else "?"
+        now = mono()
+        # Correct PIN first, BEFORE the failure lockout. Behind Funnel every
+        # client shares one source IP, so checking the lockout first let a
+        # stranger's 10 guesses lock the OWNER out too (repeatable DoS).
+        # A guesser still never gets in and still accrues failures below.
+        if given and hmac.compare_digest(given.encode("utf-8", "replace"),
+                                          PIN.encode("utf-8", "replace")):
+            # Bypass, do NOT clear the failures: the TV/controller poll
+            # every second with the correct PIN, so clearing here would
+            # reset a guesser's counter constantly and un-throttle them.
+            return False
+        retry = None
+        with _pin_lock:
+            fails = [(t, h) for t, h in _pin_failures.get(ip, [])
+                     if now - t < PIN_WINDOW_S]
+            if fails: _pin_failures[ip] = fails
+            else: _pin_failures.pop(ip, None)
+            if len(fails) >= PIN_MAX_FAILURES:
+                retry = max(1, int(PIN_WINDOW_S - (now - fails[0][0])) + 1)
+        if retry is not None:
+            self._send(429, {"error": "too many wrong PIN attempts; "
+                                      "wait %d seconds and try again" % retry},
+                       extra_headers={"Retry-After": retry})
+            return True
+        if given:
+            # Count distinct wrong PINs only: a TV retrying one stale PIN
+            # must not lock the user out, a guesser tries a new one each time.
+            digest = hashlib.sha256(given.encode("utf-8", "replace")).hexdigest()[:16]
+            with _pin_lock:
+                fails = [(t, h) for t, h in _pin_failures.get(ip, [])
+                         if now - t < PIN_WINDOW_S]
+                # Cap the list itself: parallel guesses all pass the check
+                # above before any appends, so without this the list (and
+                # memory) grew with the flood size.
+                if digest not in [h for _t, h in fails] and len(fails) < PIN_MAX_FAILURES:
+                    fails.append((now, digest))
+                _pin_failures[ip] = fails
+                if len(_pin_failures) > 4096:  # bound memory under IP churn
+                    for old_ip in list(_pin_failures)[:len(_pin_failures) - 4096]:
+                        _pin_failures.pop(old_ip, None)
+        self._send(401, {"error": "wrong pin" if given else "pin required"})
+        return True
+    def _tv_report(self, body, _num):
+        song = STATE.get("song") or {}
+        dur = _clamp_duration(song.get("duration")) or _num(body.get("duration"))
+        pos = _num(body.get("position"))
+        if dur: pos = min(pos, dur + 5)
+        if STATE.get("_pos_frozen") and STATE["playing"]:
+            STATE["position"] = pos if pos > 0 else now_pos()
+            STATE["position_at"] = mono()
+            STATE["_pos_frozen"] = False
+            log("TV reporting again: position resumed at %.1fs" % STATE["position"])
+        STATE["_tv_seen_mono"] = mono()
+        STATE["tv"] = {"position": pos, "duration": dur, "seen_at": time.time()}
+    def do_GET(self): self._guarded(self._do_GET)
+    def _do_GET(self):
         path = urllib.parse.urlparse(self.path).path
-        if path in ("/", "/index.html", "/controller.html"):
-            # Fallback controller served by the server itself (http, same origin):
-            # use this when the https Pages controller is blocked by mixed content.
-            f = ROOT / "controller.html"
-            return self._send(200, f.read_bytes() if f.exists() else b"controller missing", "text/html; charset=utf-8")
         if path == "/health":
+            # Public (no PIN) so start.sh/UIs can identify the server: keep
+            # only compat/diagnostic fields. Disk free, queue length, TV age,
+            # frozen state and uptime were needless public detail. HEAD must
+            # not ping the PO-token provider or refresh deps either.
+            head = getattr(self, "_head_only", False)
             return self._send(200, {"ok": True, "service": "la-discoteca",
                                     "version": VERSION, "port": PORT,
-                                    "status": STATE["status"], "deps": STATE["deps"]})
+                                    "status": STATE["status"],
+                                    "deps": dict(STATE["deps"]) if head else deps_cached(),
+                                    "pin_required": bool(PIN),
+                                    "pot": _pot_at[1] if head else pot_ok()})
+        if self._pin_gate(path): return
+        if path in ("/", "/index.html", "/controller.html", "/tv", "/tv.html"):
+            # Fallback UIs served by the server itself (same origin, so they
+            # auto-detect this server): controller at /, TV deck at /tv.
+            # Use these when the https Pages UI is blocked by mixed content,
+            # or to screenshot/check the DJ deck without GitHub Pages.
+            f = ROOT / ("tv.html" if path in ("/tv", "/tv.html") else "controller.html")
+            if not f.exists():
+                return self._send(500, b"UI missing - reinstall the server files",
+                                  "text/plain; charset=utf-8")
+            return self._send(200, f.read_bytes(), "text/html; charset=utf-8")
         if path == "/state":
-            return self._send(200, public_state())
+            return self._send(200, public_state(mutate=not getattr(self, "_head_only", False)))
+        if path == "/library":
+            return self._send(200, library_public())
+        if path == "/search":
+            # /search shells out to yt-dlp, so it is the one GET with a real
+            # side effect: a random website must not drive it drive-by from
+            # the user's browser (img/script tags send no Origin, but modern
+            # browsers send Sec-Fetch-Site: cross-site). The Pages controller
+            # is cross-site too, but its Origin is the allowed one; the TV
+            # and LAN controller are same-origin / send no Sec-Fetch-Site.
+            origin = self.headers.get("Origin", "")
+            if self.headers.get("Sec-Fetch-Site") == "cross-site" and not (
+                    origin == PAGES_ORIGIN
+                    or re.fullmatch(r'http://(localhost|127\.0\.0\.1)(:\d+)?', origin or "")):
+                return self._send(403, {"error": "cross-site search refused"})
+            if getattr(self, "_head_only", False):
+                # HEAD must have no side effects: searching shells out to
+                # yt-dlp and fills the search cache.
+                return self._send(405, {"error": "HEAD not supported for /search"},
+                                  extra_headers={"Allow": "GET"})
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            songs, err = search_youtube((q.get("q") or [""])[0],
+                                         (q.get("limit") or ["8"])[0])
+            if err:
+                return self._send(400, {"error": err})
+            fav_ids = {e["id"] for e in library_public()["favourites"]}
+            for s in songs:
+                s["favourite"] = s["id"] in fav_ids
+            return self._send(200, {"results": songs})
         if path.startswith("/lyrics/"):
             sid = safe_sid(urllib.parse.unquote(path[8:]))
             if not sid: return self._send(400, {"error": "bad id"})
             f = DATA / sid / "lyrics.json"
-            if f.exists(): return self._send(200, f.read_bytes())
-            return self._send(404, {"error": "no lyrics"})
+            # Fresh none record serves as 200 {lines: []} so the TV stops
+            # polling a 404 for three minutes on instrumentals.
+            # Open once and fstat the handle: stat-then-read could pair an
+            # ETag from one version with the body of its replacement.
+            try:
+                fh = open(f, "rb")
+            except OSError:
+                return self._send(404, {"error": "no lyrics"})
+            with fh:
+                try:
+                    st = os.fstat(fh.fileno())
+                    body = fh.read(2 * 1024 * 1024 + 1)
+                except OSError:
+                    return self._send(404, {"error": "no lyrics"})
+            if not _valid_lyrics_data(body, allow_none=True):
+                return self._send(404, {"error": "no lyrics"})
+            etag = '"%d-%d"' % (st.st_size, st.st_mtime_ns)
+            if self.headers.get("If-None-Match") == etag:
+                self.send_response(304)
+                self._responded = True
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Referrer-Policy", "no-referrer")
+                self.send_header("ETag", etag)
+                self.send_header("Cache-Control", "private, no-cache")
+                self._cors(); self.end_headers(); return
+            return self._send(200, body, "application/json",
+                              cache="private, no-cache",
+                              extra_headers={"ETag": etag})
         if path.startswith("/audio/"):
             sid = safe_sid(urllib.parse.unquote(path[7:]))
             if not sid: return self._send(400, {"error": "bad id"})
             mode = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get("mode", ["karaoke"])[0]
             folder = DATA / sid
             f = folder / "instrumental.wav" if mode == "karaoke" else None
-            if mode == "karaoke" and not f.exists():
+            try:
+                if f is not None and (not f.is_file() or f.stat().st_size < 2000):
+                    f = None
+            except OSError:
+                f = None
+            if f is None:
+                # Karaoke requested but no instrumental (stripping failed /
+                # not done yet): play the original instead of 404 silence.
+                f = find_original(folder)
+            try:
+                if not f or not f.is_file() or f.stat().st_size < 2000:
+                    return self._send(404, {"error": "no audio"})
+            except OSError:
                 return self._send(404, {"error": "no audio"})
-            if f is None or not f.exists():
-                f = next((p for p in folder.glob("original.*")
-                          if p.suffix in (".mp3", ".m4a", ".wav", ".opus", ".webm", ".ogg")), None)
-            if not f or not f.exists():
-                return self._send(404, {"error": "no audio"})
-            return self._serve_file(f)
+            with _STREAMS_LOCK:
+                _STREAMS[sid] = _STREAMS.get(sid, 0) + 1
+            try:
+                return self._serve_file(f)
+            finally:
+                with _STREAMS_LOCK:
+                    _STREAMS[sid] = max(0, _STREAMS.get(sid, 1) - 1)
+                    if not _STREAMS[sid]: _STREAMS.pop(sid, None)
         return self._send(404, {"error": "not found"})
 
     def _serve_file(self, f):
-        size = f.stat().st_size
-        ctype = mimetypes.guess_type(str(f))[0] or "application/octet-stream"
-        rng = self.headers.get("Range", "")
-        m = re.match(r'bytes=(\d*)-(\d*)', rng)
-        start, end, code = 0, size - 1, 200
-        if m and (m.group(1) or m.group(2)):
-            if m.group(1):
-                start = int(m.group(1)); end = int(m.group(2)) if m.group(2) else size - 1
-            else:  # suffix range: last N bytes
-                start = max(0, size - int(m.group(2)))
-            end = min(end, size - 1); code = 206
-            if start > end or start >= size:
-                self.send_response(416)
-                self.send_header("Content-Range", "bytes */%d" % size)
-                self.send_header("Content-Length", "0")
-                self._cors()
-                self.end_headers(); return
-        self.send_response(code)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Accept-Ranges", "bytes")
-        self.send_header("Content-Length", str(end - start + 1))
-        self._cors()
-        if code == 206:
-            self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
-        self.end_headers()
-        with open(f, "rb") as fh:
+        # Open first, fstat the handle, serve from it: stat-then-open could
+        # promise the old file's Content-Length/ETag and stream its
+        # replacement (instrumental swapped by a re-strip mid-request).
+        try:
+            fh = open(f, "rb")
+            st = os.fstat(fh.fileno())
+        except OSError:
+            return self._send(404, {"error": "no audio"})
+        with fh:
+            size = st.st_size
+            if size < 2000:
+                return self._send(404, {"error": "no audio"})
+            ctype = mimetypes.guess_type(str(f))[0] or "application/octet-stream"
+            etag = '"%d-%d"' % (size, int(st.st_mtime_ns))
+            # Replays of a cached song should not re-download a ~40MB WAV over
+            # Funnel. private: the URL may carry the PIN. NOTE audio_url still
+            # carries &v=<instance> for the not-yet-pushed TV UI key; dropping
+            # that (instance moves into the UI key) must ship with the Pages push.
+            if self.headers.get("If-None-Match") == etag:
+                self.send_response(304)
+                self._responded = True
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Referrer-Policy", "no-referrer")
+                self.send_header("ETag", etag)
+                self.send_header("Cache-Control", "private, max-age=86400")
+                self._cors(); self.end_headers(); return
+            rng = self.headers.get("Range", "")
+            if rng and self.headers.get("If-Range") not in (None, etag):
+                rng = ""  # file changed since the partial download: send it whole
+            m = re.fullmatch(r'bytes=(\d*)-(\d*)', rng.strip())
+            start, end, code = 0, size - 1, 200
+            if m and (m.group(1) or m.group(2)):
+                # Bound digit counts before int(): a Range header with 100k
+                # digits must not crash/hang the handler. >18 digits is beyond
+                # any file here, so clamp semantically instead of converting.
+                if len(m.group(1)) > 18:
+                    start, end = size, size - 1  # unsatisfiable -> 416 below
+                elif m.group(1):
+                    start = int(m.group(1))
+                    end = size - 1 if not m.group(2) or len(m.group(2)) > 18 else int(m.group(2))
+                elif len(m.group(2)) > 18:  # suffix longer than the file: whole file
+                    start, end = 0, size - 1
+                else:  # suffix range: last N bytes
+                    start = max(0, size - int(m.group(2)))
+                end = min(end, size - 1); code = 206
+                if start > end or start >= size:
+                    self.send_response(416)
+                    self._responded = True
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.send_header("Referrer-Policy", "no-referrer")
+                    self.send_header("Content-Range", "bytes */%d" % size)
+                    self.send_header("Content-Length", "0")
+                    self._cors()
+                    self.end_headers(); return
+            self.send_response(code)
+            self._responded = True
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Content-Type", ctype)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "private, max-age=86400")
+            self.send_header("Content-Length", str(end - start + 1))
+            self._cors()
+            if code == 206:
+                self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
+            self.end_headers()
+            if getattr(self, "_head_only", False): return
             fh.seek(start); remaining = end - start + 1
             while remaining > 0:
                 chunk = fh.read(min(65536, remaining))
                 if not chunk: break
-                self.wfile.write(chunk); remaining -= len(chunk)
+                try: self.wfile.write(chunk)
+                except OSError: return
+                remaining -= len(chunk)
 
-    def do_POST(self):
-        path = urllib.parse.urlparse(self.path).path
-        if path == "/upload":
-            name = Path(urllib.parse.unquote(self.headers.get("X-Filename", "upload.mp3"))).name
-            inbox = DATA / "inbox"; inbox.mkdir(exist_ok=True)
-            n = int(self.headers.get("Content-Length") or 0)
-            if n <= 0 or n > 200 * 1024 * 1024:
-                return self._send(413, {"error": "file too large"})
+    def _handle_upload(self):
+        # Raw file body (no JSON content-type: the controller sends the File
+        # itself). The custom X-Filename header is required, which forces a
+        # CORS preflight cross-origin like the JSON rule does for POSTs.
+        raw_name = self.headers.get("X-Filename")
+        if not raw_name:
+            return self._send(400, {"error": "missing X-Filename header"})
+        name = Path(urllib.parse.unquote(raw_name)).name
+        name = re.sub(r'[\x00-\x1f\x7f]', '', name).strip().lstrip('.')
+        suffix = Path(name).suffix.lower()
+        if suffix not in (".mp3", ".m4a", ".wav", ".opus", ".webm", ".ogg", ".flac"):
+            return self._send(400, {"error": "audio files only (.mp3/.m4a/.wav/.opus/.ogg/.flac/.webm)"})
+        stem = Path(name).stem.strip() or "upload"
+        # Cap by BYTES, not chars: 120 multibyte chars can exceed the
+        # filesystem's 255-byte name limit and crash the upload open().
+        stem = stem.encode("utf-8")[:120 - len(suffix)].decode("utf-8", "ignore").rstrip() or "upload"
+        name = stem + suffix
+        raw_n = (self.headers.get("Content-Length") or "0").strip()
+        if len(raw_n) > 12:
+            return self._send(413, {"error": "file too large"})
+        try: n = int(raw_n)
+        except Exception: n = 0
+        if n <= 0:
+            return self._send(400, {"error": "empty upload"})
+        if n > UPLOAD_MAX_BYTES:
+            return self._send(413, {"error": "file too large (limit %d MB)"
+                                             % (UPLOAD_MAX_BYTES // (1024 * 1024))})
+        inbox = DATA / "inbox"; inbox.mkdir(exist_ok=True)
+        # Disk + inbox quota, reserved under a lock so concurrent uploads
+        # cannot each pass the check and together fill the disk. The inbox
+        # is staging: without a quota, repeated uploads (never played, so
+        # never copied out) grew it without bound between weekly cleanups.
+        with _upload_lock:
+            inbox_files = []  # (mtime, size, path) of completed uploads
+            inbox_bytes = 0
+            try:
+                for f in inbox.iterdir():
+                    try:
+                        if f.name.startswith(".upload-") and f.name.endswith(".tmp"):
+                            # In-flight uploads are covered by the reservation
+                            # below, so counting the partial file too would
+                            # double-charge concurrent uploads. Abandoned
+                            # partials (server killed mid-upload) go here.
+                            if time.time() - f.lstat().st_mtime > 3600:
+                                f.unlink(missing_ok=True)
+                            continue
+                        if f.is_file() and not f.is_symlink():
+                            st = f.stat()
+                            inbox_files.append((st.st_mtime, st.st_size, f))
+                            inbox_bytes += st.st_size
+                    except OSError:
+                        pass
+            except OSError:
+                pass
+            if inbox_bytes + _upload_reserved[0] + n > INBOX_MAX_BYTES:
+                # Make room from abandoned staging files instead of wedging
+                # uploads until the 7-day cleanup: oldest unqueued uploads
+                # over a day old go first. (There is no UI to delete an
+                # unqueued upload, so refusing here left no recovery.)
+                with LOCK:
+                    queued_names = {Path(str(q.get("local_file") or "")).name
+                                    for q in STATE["queue"]}
+                    for mtime, size, f in sorted(inbox_files):
+                        if inbox_bytes + _upload_reserved[0] + n <= INBOX_MAX_BYTES:
+                            break
+                        if f.name in queued_names or time.time() - mtime < 86400:
+                            continue
+                        try:
+                            f.unlink(); inbox_bytes -= size
+                            log("inbox quota: removed abandoned upload", f.name)
+                        except OSError:
+                            pass
+            if inbox_bytes + _upload_reserved[0] + n > INBOX_MAX_BYTES:
+                return self._send(413, {"error": "upload inbox is full; play queued "
+                                                 "uploads first, then retry"})
+            try:
+                free = shutil.disk_usage(DATA).free
+            except Exception:
+                free = None
+            if free is not None and free < n + UPLOAD_DISK_RESERVE_BYTES:
+                return self._send(507, {"error": "server disk is nearly full "
+                                                 "(%d MB free); free some space, then retry"
+                                                 % (free // (1024 * 1024))})
+            _upload_reserved[0] += n
+        tmp = None
+        try:
+            # Write to a partial-upload temp name, publish by hard-link only
+            # once complete and validated: a server killed mid-upload used
+            # to leave a truncated file under the final name, indistinguish-
+            # able from a complete upload and holding inbox quota for a week.
+            fh = None
+            for _ in range(50):
+                tmp = inbox / (".upload-%d-%d-%d%s.tmp" % (os.getpid(),
+                               threading.get_ident(), time.time_ns(), suffix))
+                try:
+                    fh = open(tmp, "xb"); break
+                except FileExistsError:
+                    continue
+            if fh is None:
+                return self._send(500, {"error": "could not store upload, try again"})
+            remaining = n
+            # Overall deadline, not just per-read socket timeout: a trickle
+            # upload (1 byte per timeout window) otherwise holds its inbox
+            # quota reservation and thread indefinitely.
+            deadline = mono() + max(180, min(900, n // (256 * 1024)))
+            try:
+                with fh:
+                    while remaining > 0:
+                        if mono() > deadline:
+                            raise OSError("upload too slow")
+                        chunk = self.rfile.read(min(65536, remaining))
+                        if not chunk: break
+                        fh.write(chunk); remaining -= len(chunk)
+            except OSError:
+                tmp.unlink(missing_ok=True)
+                return self._send(400, {"error": "upload incomplete - connection dropped, try again"})
+            if remaining > 0:
+                tmp.unlink(missing_ok=True)
+                return self._send(400, {"error": "upload incomplete - connection dropped, try again"})
+            # Validate now, while the user is still looking at the upload:
+            # a renamed text file / truncated download used to be accepted,
+            # queued, and only fail when its turn came.
+            if not valid_audio(tmp, write_marker=False):
+                tmp.unlink(missing_ok=True)
+                return self._send(400, {"error": "That file does not look like playable "
+                                                 "audio. Upload a complete "
+                                                 ".mp3/.m4a/.wav/.opus/.ogg/.flac file."})
+            # Publish without overwriting: os.link fails if the name exists,
+            # so two same-name uploads cannot truncate each other.
             dest = inbox / name
-            with open(dest, "wb") as fh:
-                remaining = n
-                while remaining > 0:
-                    chunk = self.rfile.read(min(65536, remaining))
-                    if not chunk: break
-                    fh.write(chunk); remaining -= len(chunk)
-            return self._send(200, {"ok": True, "local_file": str(dest), "name": name})
+            for _ in range(50):
+                try:
+                    os.link(tmp, dest); break
+                except FileExistsError:
+                    dest = inbox / ("%s-%d%s" % (Path(name).stem, time.time_ns(), suffix))
+                except OSError:
+                    if not dest.exists():
+                        os.replace(tmp, dest); tmp = None; break
+                    dest = inbox / ("%s-%d%s" % (Path(name).stem, time.time_ns(), suffix))
+            else:
+                tmp.unlink(missing_ok=True)
+                return self._send(500, {"error": "could not store upload, try again"})
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
+            return self._send(200, {"ok": True, "local_file": str(dest),
+                                    "name": dest.name})
+        finally:
+            with _upload_lock:
+                _upload_reserved[0] = max(0, _upload_reserved[0] - n)
+
+    def do_POST(self): self._guarded(self._do_POST)
+    def _do_POST(self):
+        path = urllib.parse.urlparse(self.path).path
+        if self._pin_gate(path): return
+        if self._framing_error():
+            return self._send(400, {"error": "unsupported request framing "
+                                             "(chunked/duplicate Content-Length)"})
+        if path == "/upload":
+            return self._handle_upload()
+        if self._require_json(): return
         body = self._json_body()
+        if body is None:
+            return self._send(400, {"error": "invalid JSON body"})
+        def make_job():
+            url = body.get("url") if isinstance(body.get("url"), str) else None
+            local_file = body.get("local_file") if isinstance(body.get("local_file"), str) else None
+            return {"url": url if url and len(url) <= 2048 else None,
+                    "local_file": local_file if local_file and len(local_file) <= 512 else None,
+                    "karaoke": body.get("karaoke", True) is not False,
+                    "title": _truncate(body.get("title"), TITLE_MAX) or None}
+        def job_error(job):
+            if job["url"] and not yt_id(job["url"]):
+                return yt_reject_reason(job["url"]) or "That does not look like a YouTube link."
+            if not job["url"] and not job["local_file"]:
+                return "Paste a YouTube link first."
+            return None
+        if path == "/playlist":
+            # Expansion shells out to yt-dlp: never hold LOCK across it, or
+            # /state polls from TV+controller freeze for up to a minute.
+            pl_url = body.get("url") if isinstance(body.get("url"), str) else ""
+            songs, pl_title, err = expand_playlist(pl_url[:2048])
+            pl_title = _truncate(pl_title, TITLE_MAX)
+            if err:
+                return self._send(400, {"error": err})
+            karaoke = body.get("karaoke", True) is not False
+            play_first = body.get("play_first") is True
+            added = skipped = 0
+            with LOCK:
+                queued_ids = {yt_id(q.get("url") or "") for q in STATE["queue"]}
+                if STATE.get("_processing_key"):
+                    queued_ids.add(STATE["_processing_key"])
+                current_id = (STATE.get("song") or {}).get("id")
+                jobs = []
+                for s in songs:
+                    if s["id"] in queued_ids or (s["id"] == current_id and not play_first):
+                        skipped += 1; continue
+                    capacity = QUEUE_MAX - len(STATE["queue"]) + (1 if play_first else 0)
+                    if len(jobs) >= capacity:
+                        skipped += 1; continue
+                    jobs.append({"url": s["url"], "local_file": None,
+                                 "karaoke": karaoke, "title": s["title"]})
+                    queued_ids.add(s["id"])
+                if play_first and jobs:
+                    first, rest = jobs[0], jobs[1:]
+                    for job in rest:
+                        _qid[0] += 1; job["qid"] = "q%d-%d" % (int(time.time()), _qid[0])
+                        STATE["queue"].append(job)
+                    added = len(jobs)
+                    STATE["status"] = "processing"; STATE["message"] = "Preparing…"
+                    STATE["failures"] = 0
+                    start_job(first)
+                else:
+                    for job in jobs:
+                        _qid[0] += 1; job["qid"] = "q%d-%d" % (int(time.time()), _qid[0])
+                        STATE["queue"].append(job)
+                    added = len(jobs)
+                    if added and STATE["status"] in ("idle", "error"):
+                        advance_queue(reset_failures=True)
+                state = public_state()
+            state.update({"added": added, "skipped": skipped,
+                          "playlist_title": pl_title,
+                          "message": ("Added %d song%s%s." % (
+                              added, "" if added == 1 else "s",
+                              (" (%d skipped: already queued, unavailable, or queue full)" % skipped)
+                              if skipped else "")) if added else
+                              "Nothing added — those songs are already queued or the queue is full."})
+            return self._send(200, state)
+        # Decide under LOCK, send after releasing it: an error response
+        # written to a slow/stalled client used to hold LOCK for up to the
+        # 60s socket timeout, freezing /state, tv-report and the watchdog.
+        code, payload = 200, None
         with LOCK:
             if path == "/play":
-                job = {"url": body.get("url"), "local_file": body.get("local_file"),
-                       "karaoke": body.get("karaoke", True), "title": body.get("title")}
-                STATE["status"] = "processing"; STATE["message"] = "Preparing…"
-                threading.Thread(target=start_job, args=(job,), daemon=True).start()
+                job = make_job()
+                err = job_error(job)
+                if err:
+                    code, payload = 400, {"error": err}
+                # Funnel retry of a Play whose response was lost: same song
+                # already processing must not restart the pipeline.
+                # ...but only if the karaoke choice matches too: toggling
+                # Karaoke and pressing Play again must not be swallowed.
+                elif STATE["status"] == "processing" and job_key(job) \
+                        and job_key(job) == STATE.get("_processing_key") \
+                        and job["karaoke"] == STATE.get("_processing_karaoke", True):
+                    pass
+                else:
+                    STATE["status"] = "processing"; STATE["message"] = "Preparing…"; STATE["failures"] = 0
+                    start_job(job)  # synchronous seq assignment: order is request order
             elif path == "/queue":
-                job = {"url": body.get("url"), "local_file": body.get("local_file"),
-                       "karaoke": body.get("karaoke", True), "title": body.get("title")}
-                STATE["queue"].append(job)
-                STATE["message"] = ""
+                job = make_job()
+                err = job_error(job)
+                if err:
+                    code, payload = 400, {"error": err}
+                elif len(STATE["queue"]) >= QUEUE_MAX:
+                    code, payload = 400, {"error": "Queue is full (%d songs)." % QUEUE_MAX}
+                else:
+                    if job_key(job) and (
+                            job_key(job) == STATE.get("_processing_key")
+                            or (STATE["status"] in ("playing", "paused")
+                                and job_key(job) == (STATE.get("song") or {}).get("id"))
+                            or (STATE["queue"] and job_key(STATE["queue"][-1]) == job_key(job)
+                                and job["karaoke"] == (STATE["queue"][-1].get("karaoke", True) is not False))):
+                        pass  # double-tap / lost-response retry: ignore duplicate
+                    else:
+                        _qid[0] += 1; job["qid"] = "q%d-%d" % (int(time.time()), _qid[0])
+                        STATE["queue"].append(job)
+                    STATE["message"] = ""
+                    # Error state keeps the old song in STATE; queueing then must
+                    # still start, not sit waiting for a Next that may never come.
+                    if STATE["status"] in ("idle", "error"):
+                        advance_queue(reset_failures=True)
+            elif path == "/queue-remove":
+                qid = body.get("qid")
+                if isinstance(qid, str) and qid:
+                    STATE["queue"] = [q for q in STATE["queue"] if q.get("qid") != qid]
+                else:  # old clients only; index must be a real int, not true/1.9
+                    idx = body.get("index")
+                    if isinstance(idx, int) and not isinstance(idx, bool) \
+                            and 0 <= idx < len(STATE["queue"]):
+                        STATE["queue"].pop(idx)
+            elif path == "/queue-clear":
+                STATE["queue"] = []
             elif path == "/pause":
-                if STATE["song"]:
-                    STATE["position"] = now_pos(); STATE["position_at"] = time.time()
+                # No-op pause must not overwrite a load/seek in the command slot.
+                if STATE["song"] and STATE["status"] == "playing":
+                    STATE["position"] = now_pos(); STATE["position_at"] = mono()
+                    STATE["_pos_frozen"] = False
                     STATE["playing"] = False; STATE["status"] = "paused"; set_command("pause")
             elif path == "/resume":
-                if STATE["song"]:
-                    STATE["position_at"] = time.time(); STATE["playing"] = True
+                if STATE["song"] and STATE["status"] == "paused":
+                    STATE["position_at"] = mono(); STATE["playing"] = True
+                    STATE["_pos_frozen"] = _tv_stale()
                     STATE["status"] = "playing"; set_command("resume")
             elif path == "/seek":
-                STATE["position"] = max(0.0, float(body.get("position", 0))); STATE["position_at"] = time.time()
-                set_command("seek", STATE["position"])
+                _pos = body.get("position")
+                if isinstance(_pos, bool) or not isinstance(_pos, (int, float)):
+                    code, payload = 400, {"error": "seek needs a numeric position."}
+                else:
+                    apply_seek(_clamp_float(_pos, 0, 86400, 0))
             elif path == "/volume":
-                STATE["volume"] = max(0.0, min(1.0, float(body.get("volume", 0.8))))
+                _old = STATE["volume"]
+                STATE["volume"] = _clamp_float(body.get("volume"), 0, 1, _old)
                 set_command("volume", STATE["volume"])
+                if abs(STATE["volume"] - _old) > 0.001:
+                    persist_settings()
+            elif path == "/lyrics-offset":
+                if body.get("reset") is True:
+                    STATE["lyrics_offset"] = 0
+                elif "delta" in body:
+                    STATE["lyrics_offset"] = _clamp_float(
+                        STATE["lyrics_offset"] + _clamp_float(body.get("delta"), -10, 10, 0),
+                        -10, 10, STATE["lyrics_offset"])
+                else:
+                    STATE["lyrics_offset"] = _clamp_float(
+                        body.get("offset"), -10, 10, STATE["lyrics_offset"])
+                # Snap to 0.1s: float dust (0.30000004) must not persist/show.
+                STATE["lyrics_offset"] = round(STATE["lyrics_offset"] * 10) / 10
+                set_command("lyrics-offset", STATE["lyrics_offset"])
+                persist_settings()
+            elif path == "/favourite":
+                entry = _clean_entry(body)
+                want = body.get("favourite")
+                if not entry:
+                    code, payload = 400, {"error": "That song cannot be favourited (no valid YouTube id)."}
+                elif want is not None and not isinstance(want, bool):
+                    # "false" the string is truthy: never guess the intent.
+                    code, payload = 400, {"error": "favourite must be true or false."}
+                else:
+                    existing = [e for e in _LIBRARY["favourites"]
+                                if isinstance(e, dict) and e.get("id") == entry["id"]]
+                    if want is None:
+                        want = not existing  # toggle
+                    if want and not existing:
+                        if len(_LIBRARY["favourites"]) >= FAVOURITES_MAX:
+                            code, payload = 400, {"error": "Favourites is full (%d). Remove one first." % FAVOURITES_MAX}
+                        else:
+                            _LIBRARY["favourites"].insert(0, entry)
+                            _save_library()
+                    elif not want:
+                        _LIBRARY["favourites"] = [e for e in _LIBRARY["favourites"]
+                                                  if not (isinstance(e, dict) and e.get("id") == entry["id"])]
+                        _save_library()
+                    else:
+                        _save_library()
+                # fall through: response is public_state; UI refetches /library
+            elif path == "/history-clear":
+                _LIBRARY["history"] = []
+                _save_library()
             elif path == "/next":
-                threading.Thread(target=advance_queue, daemon=True).start()
+                advance_queue(reset_failures=True)
             elif path == "/ended":
-                threading.Thread(target=advance_queue, args=(body.get("id"),), daemon=True).start()
+                # A malformed /ended must be a no-op, never a manual Next:
+                # id missing/non-string used to advance unconditionally, and
+                # instance=true matched instance 1.
+                inst = body.get("instance")
+                if isinstance(body.get("id"), str) and body["id"] and (
+                        inst is None or (isinstance(inst, int)
+                                         and not isinstance(inst, bool))):
+                    advance_queue(body["id"], inst)
             elif path == "/tv-report":
-                STATE["tv"] = {"position": body.get("position", 0),
-                                "duration": body.get("duration", 0), "seen_at": time.time()}
+                def _num(v):
+                    return _clamp_float(v, 0, 86400, 0)
+                # Stale TV tab reporting the previous song must not unfreeze/
+                # re-anchor the current one. Old clients send no id: accept.
+                _song = STATE.get("song") or {}
+                if isinstance(body.get("id"), str) and body["id"] and \
+                        _song.get("id") and body["id"] != _song.get("id"):
+                    pass  # ignore stale report entirely
+                elif isinstance(body.get("instance"), int) and \
+                        not isinstance(body.get("instance"), bool) and \
+                        _song.get("instance") is not None and \
+                        body["instance"] != _song.get("instance"):
+                    pass
+                else:
+                    self._tv_report(body, _num)
+                    pass
             else:
-                return self._send(404, {"error": "not found"})
-        return self._send(200, public_state())
+                code, payload = 404, {"error": "not found"}
+            if payload is None:
+                payload = public_state()
+        return self._send(code, payload)
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+    # Default backlog is 5: TV poll + report + health + controller poll +
+    # audio range requests arriving together could get connection-refused.
+    request_queue_size = 64
+    # ThreadingHTTPServer spawns a thread per connection with no cap: a
+    # flood of half-open/slow connections (Funnel is public) could exhaust
+    # threads/memory/FDs. 64 is far above TV+controller+audio ranges.
+    MAX_CONNECTIONS = 64
+
+    def __init__(self, *args, **kwargs):
+        self._slots = threading.BoundedSemaphore(self.MAX_CONNECTIONS)
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(blocking=False):
+            # Answer 503 rather than just closing: closing with the request
+            # unread RSTs the client, which UIs report as "unreachable".
+            try:
+                body = b'{"error": "server busy, retry in a few seconds"}'
+                request.settimeout(2)
+                request.sendall(b"HTTP/1.1 503 Service Unavailable\r\n"
+                                b"Content-Type: application/json\r\n"
+                                b"X-Content-Type-Options: nosniff\r\n"
+                                b"Retry-After: 2\r\n"
+                                b"Content-Length: %d\r\n\r\n" % len(body) + body)
+                request.shutdown(socket.SHUT_WR)
+            except Exception:
+                pass
+            try:
+                request.close()
+            except Exception:
+                pass
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
 
 if __name__ == "__main__":
-    print("La Discoteca server on http://0.0.0.0:%d  deps=%s" % (PORT, STATE["deps"]))
-    ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
+    # Bind FIRST: a second copy started by mistake used to run cache
+    # cleanup (evicting songs, deleting old inbox files) against the live
+    # server's data before discovering the port was taken.
+    try:
+        server = Server(("0.0.0.0", PORT), Handler)
+    except OSError as e:
+        log("FATAL: cannot bind port %d (%s). Another copy already running? "
+            "pkill -f server/server.py then retry." % (PORT, e)); sys.exit(1)
+    cleanup_cache(startup=True)
+    if not _start_thread(_watchdog_loop):
+        log("WARNING: watchdog thread did not start; a song whose TV never "
+            "reports /ended will not auto-advance")
+    if PIN and any(ord(c) > 127 or ord(c) < 32 for c in PIN):
+        # Browsers cannot send non-Latin-1 header values, so such a PIN can
+        # never be presented by the UIs -- warn instead of locking everyone
+        # out silently. (The PIN itself is never logged.)
+        log("WARNING: the configured PIN contains characters a browser header "
+            "cannot send; the UIs may never be able to present it. "
+            "Use plain ASCII letters/digits/symbols.")
+    log("La Discoteca v%s on http://0.0.0.0:%d deps=%s pin=%s pot=%s" %
+        (VERSION, PORT, STATE["deps"], "on" if PIN else "OFF (funnel is public!)", pot_ok()))
+    def _shutdown(signum, _frame):
+        log("signal %d: shutting down" % signum)
+        _shutting_down.set()
+        terminate_active_procs()
+        _start_thread(server.shutdown)
+    for _sig in (signal.SIGTERM, signal.SIGINT, getattr(signal, "SIGHUP", None)):
+        if _sig is not None:
+            try:
+                signal.signal(_sig, _shutdown)
+            except Exception:
+                pass
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+        # Give children a grace period, then force-kill any survivors so a
+        # restart never runs two Demucs/yt-dlp pipelines at once.
+        terminate_active_procs()
+        _deadline = mono() + 3
+        while mono() < _deadline:
+            with _active_procs_lock:
+                if not _active_procs:
+                    break
+            time.sleep(0.1)
+        terminate_active_procs(signal.SIGKILL)

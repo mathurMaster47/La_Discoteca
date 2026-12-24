@@ -1,0 +1,1092 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#050510">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ccircle cx='32' cy='32' r='30' fill='%23050510'/%3E%3Ccircle cx='32' cy='32' r='18' fill='%23ff2e88'/%3E%3Ccircle cx='32' cy='32' r='5' fill='%23050510'/%3E%3C/svg%3E">
+<title>La Discoteca</title>
+<style>
+html,body{margin:0;height:100%;background:#050510;color:#fff;overflow:hidden;
+ font-family:-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
+#bg{position:fixed;left:0;top:0;right:0;bottom:0;box-shadow:inset 0 0 220px rgba(0,0,0,.85);
+ background:radial-gradient(circle at 22% 88%,rgba(255,46,136,.32) 0,rgba(5,5,16,0) 48%),
+ radial-gradient(circle at 78% 88%,rgba(0,209,255,.28) 0,rgba(5,5,16,0) 48%),
+ radial-gradient(circle at 50% 0%,rgba(123,47,247,.22) 0,rgba(5,5,16,0) 52%),#050510}
+#title{position:fixed;top:20px;left:50%;-webkit-transform:translateX(-50%);transform:translateX(-50%);
+ text-align:center;text-indent:8px;white-space:nowrap;font-size:46px;font-weight:800;letter-spacing:8px;z-index:3;
+ color:#ff2e88;filter:drop-shadow(0 0 22px rgba(180,77,255,.45))}
+@supports ((-webkit-background-clip:text) or (background-clip:text)){
+ #title{background:linear-gradient(92deg,#ff2e88,#b44dff 48%,#00d1ff);
+  -webkit-background-clip:text;background-clip:text;color:transparent}}
+#song{position:fixed;top:84px;left:0;right:0;text-align:center;font-size:30px;font-weight:600;color:rgba(255,255,255,.92);z-index:3;
+ text-shadow:0 2px 24px rgba(0,0,0,.8);padding:0 16vw;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#status{position:fixed;left:50%;bottom:calc(38vmin + 252px);width:92vw;max-width:1180px;-webkit-transform:translateX(-50%);transform:translateX(-50%);box-sizing:border-box;text-align:center;
+ font-size:27px;line-height:1.4;color:#ffd166;padding:18px 28px;border-radius:22px;display:none;
+ background:rgba(13,13,28,.94);border:1px solid rgba(255,209,102,.5);
+ box-shadow:0 24px 70px rgba(0,0,0,.75);white-space:pre-line;z-index:9}
+#status.err{display:block;color:#ffb3c0;border-color:rgba(255,107,129,.65)}
+#status.proc{display:block}
+#status.info{display:block;color:#bfe9ff;border-color:rgba(0,209,255,.5)}
+/* ---------- DJ controller deck ---------- */
+#deck{position:fixed;left:50%;bottom:3vh;z-index:1;display:flex;align-items:stretch;
+ -webkit-transform:translateX(-50%);transform:translateX(-50%);
+ padding:26px 30px 20px;background-color:#0c0c1e;border-radius:30px;border:1px solid rgba(255,255,255,.14);
+ background:radial-gradient(circle 7px at 22px 22px,#3a3a58 0,#3a3a58 3px,#101020 4px,rgba(0,0,0,0) 7px),
+  radial-gradient(circle 7px at calc(100% - 22px) 22px,#3a3a58 0,#3a3a58 3px,#101020 4px,rgba(0,0,0,0) 7px),
+  radial-gradient(circle 7px at 22px calc(100% - 22px),#3a3a58 0,#3a3a58 3px,#101020 4px,rgba(0,0,0,0) 7px),
+  radial-gradient(circle 7px at calc(100% - 22px) calc(100% - 22px),#3a3a58 0,#3a3a58 3px,#101020 4px,rgba(0,0,0,0) 7px),
+  linear-gradient(180deg,#1a1a32,#0c0c1e 55%,#080814);
+ box-shadow:0 44px 100px rgba(0,0,0,.82),-70px 34px 90px rgba(255,46,136,.17),
+  70px 34px 90px rgba(0,209,255,.17),inset 0 1px 0 rgba(255,255,255,.13)}
+#deck:before{content:"";position:absolute;left:40px;right:40px;top:0;height:3px;border-radius:3px;
+ background:linear-gradient(92deg,#ff2e88,#b44dff 50%,#00d1ff);
+ box-shadow:0 0 18px rgba(180,77,255,.85)}
+.deckSide{display:flex;flex-direction:column;align-items:center}
+.platterWrap{position:relative;padding:15px;border-radius:50%;
+ background:radial-gradient(circle,#262644,#101020 72%);
+ box-shadow:inset 0 2px 10px rgba(255,255,255,.14),inset 0 -14px 30px rgba(0,0,0,.65),0 20px 44px rgba(0,0,0,.65)}
+#sideL .platterWrap{box-shadow:inset 0 2px 10px rgba(255,255,255,.14),inset 0 -14px 30px rgba(0,0,0,.65),0 20px 44px rgba(0,0,0,.65),0 0 44px rgba(255,46,136,.30)}
+#sideR .platterWrap{box-shadow:inset 0 2px 10px rgba(255,255,255,.14),inset 0 -14px 30px rgba(0,0,0,.65),0 20px 44px rgba(0,0,0,.65),0 0 44px rgba(0,209,255,.30)}
+.jogRing{position:absolute;left:5px;top:5px;right:5px;bottom:5px;border-radius:50%;
+ border:6px dashed rgba(255,255,255,.20);
+ -webkit-animation:spin 16s linear infinite reverse;animation:spin 16s linear infinite reverse}
+.disc{will-change:transform;position:relative;width:38vmin;height:38vmin;max-width:430px;max-height:430px;border-radius:50%;
+ background-color:#0d0d1a;background:repeating-radial-gradient(circle,#0d0d1a 0,#0d0d1a 5px,#1e1e34 5px,#1e1e34 11px);
+ border:5px solid rgba(255,255,255,.16);
+ box-shadow:0 24px 60px rgba(0,0,0,.75),inset 0 0 70px rgba(255,255,255,.07);
+ -webkit-animation:spin 3.4s linear infinite;animation:spin 3.4s linear infinite}
+.disc:after{content:"";position:absolute;left:50%;top:50%;width:34%;height:34%;
+ -webkit-transform:translate(-50%,-50%);transform:translate(-50%,-50%);border-radius:50%;
+ background:radial-gradient(circle at 35% 32%,#ff7ab8,#ff2e88 45%,#7b2ff7);
+ box-shadow:inset 0 0 0 9px rgba(255,255,255,.16),0 0 34px rgba(255,46,136,.55)}
+.disc:before{content:"";position:absolute;left:50%;top:50%;width:7%;height:7%;
+ -webkit-transform:translate(-50%,-50%);transform:translate(-50%,-50%);border-radius:50%;
+ background:#050510;z-index:2;box-shadow:inset 0 0 0 3px rgba(255,255,255,.28)}
+#discR{-webkit-animation-direction:reverse;animation-direction:reverse}
+#discR:after{background:radial-gradient(circle at 35% 32%,#8be9ff,#00d1ff 45%,#2456ff);
+ box-shadow:inset 0 0 0 9px rgba(255,255,255,.16),0 0 34px rgba(0,209,255,.55)}
+.shine{position:absolute;left:15px;top:15px;right:15px;bottom:15px;border-radius:50%;z-index:1;pointer-events:none;
+ background:radial-gradient(ellipse 72% 36% at 50% 20%,rgba(255,255,255,.20),rgba(255,255,255,0) 65%);
+}
+.marker{position:absolute;left:50%;top:4%;width:13px;height:13px;margin-left:-7px;border-radius:50%;z-index:3;
+ background:#fff;box-shadow:0 0 14px rgba(255,46,136,.95),0 0 4px #fff}
+#discR .marker{box-shadow:0 0 14px rgba(0,209,255,.95),0 0 4px #fff}
+body.paused .disc,body.paused .jogRing{-webkit-animation-play-state:paused;animation-play-state:paused}
+body.idle .disc{-webkit-animation-duration:28s;animation-duration:28s;-webkit-animation-play-state:running;animation-play-state:running}
+body.idle .jogRing{-webkit-animation-play-state:paused;animation-play-state:paused}
+body.idle .seg,body.idle #eq span{-webkit-animation-play-state:paused;animation-play-state:paused}
+body.paused.processing .jogRing{-webkit-animation-play-state:running;animation-play-state:running}
+@-webkit-keyframes spin{from{-webkit-transform:rotate(0)}to{-webkit-transform:rotate(360deg)}}
+@keyframes spin{from{transform:rotate(0)}to{transform:rotate(360deg)}}
+/* performance pads */
+.pads{width:100%;margin-top:18px;display:flex;flex-wrap:wrap;justify-content:space-between}
+.pad{width:22.5%;height:34px;margin-bottom:9px;border-radius:9px;box-sizing:border-box;
+ background:rgba(255,46,136,.13);border:1px solid rgba(255,46,136,.45);
+ box-shadow:inset 0 1px 0 rgba(255,255,255,.18)}
+.pad.alt{background:rgba(180,77,255,.13);border-color:rgba(180,77,255,.5)}
+.pad.lit{-webkit-animation:padPulse 1.9s ease-in-out infinite alternate;animation:padPulse 1.9s ease-in-out infinite alternate;background:linear-gradient(180deg,rgba(255,140,196,.98),rgba(255,46,136,.9));
+ box-shadow:0 0 20px rgba(255,46,136,.8),inset 0 1px 0 rgba(255,255,255,.5);
+}
+#sideR .pad{background:rgba(0,209,255,.12);border-color:rgba(0,209,255,.45)}
+#sideR .pad.alt{background:rgba(36,86,255,.14);border-color:rgba(80,130,255,.55)}
+#sideR .pad.lit{background:linear-gradient(180deg,rgba(140,233,255,.98),rgba(0,180,255,.9));
+ box-shadow:0 0 20px rgba(0,209,255,.8),inset 0 1px 0 rgba(255,255,255,.5)}
+@-webkit-keyframes padPulse{from{opacity:.72}to{opacity:1}}
+@keyframes padPulse{from{opacity:.72}to{opacity:1}}
+body.paused .pad.lit{-webkit-animation-play-state:paused;animation-play-state:paused;opacity:.5}
+/* ---------- mixer ---------- */
+#mixer{width:25vmin;max-width:290px;margin:0 24px;padding:2px 16px 0;display:flex;flex-direction:column;
+ justify-content:space-between;align-items:center;
+ border-left:1px solid rgba(255,255,255,.09);border-right:1px solid rgba(255,255,255,.09);
+ background:linear-gradient(180deg,rgba(255,255,255,.05),rgba(255,255,255,0) 42%)}
+.knobRow{display:flex;justify-content:space-between;width:100%}
+.knobCol{display:flex;flex-direction:column;align-items:center}
+.knob{transition:-webkit-transform .25s;transition:transform .25s;width:37px;height:37px;border-radius:50%;margin:6px 0 3px;position:relative;
+ background:radial-gradient(circle at 35% 30%,#51517a,#17172b 72%);
+ border:2px solid rgba(255,255,255,.24);box-shadow:0 7px 15px rgba(0,0,0,.65),inset 0 1px 3px rgba(255,255,255,.35)}
+.knob:after{content:"";position:absolute;left:50%;top:3px;width:4px;height:13px;margin-left:-2px;border-radius:2px;
+ background:#ff2e88;box-shadow:0 0 9px rgba(255,46,136,.95)}
+.knobCol.r .knob:after{background:#00d1ff;box-shadow:0 0 9px rgba(0,209,255,.95)}
+.knobLbl{font-size:10px;letter-spacing:2px;color:rgba(255,255,255,.48);margin-bottom:3px}
+.vuCol{display:flex;flex-direction:column;align-items:center}
+.knob.big{width:46px;height:46px;margin-top:2px}
+.knob.big:after{background:#b44dff;box-shadow:0 0 9px rgba(180,77,255,.95);height:16px}
+.vuWrap{display:flex;align-items:flex-end;padding-top:8px}
+.vu{display:flex;flex-direction:column-reverse;margin:0 4px}
+.seg{transition:opacity .18s;width:15px;height:8px;margin-top:4px;border-radius:2px;background:#2bff88;opacity:.22;
+}
+.seg:nth-child(6),.seg:nth-child(7){background:#ffd166}
+.seg:nth-child(8){background:#ff4757}
+@-webkit-keyframes vu{from{opacity:.16}to{opacity:1}}
+@keyframes vu{from{opacity:.16}to{opacity:1}}
+body.paused .seg{-webkit-animation-play-state:paused;animation-play-state:paused;opacity:.22}
+#eq{text-align:center;height:42px;transition:opacity .3s}
+#eq span{display:inline-block;width:5px;height:38px;margin:0 2px;border-radius:3px;vertical-align:bottom;
+ background:linear-gradient(#00d1ff,#ff2e88);opacity:.9;
+ -webkit-transform-origin:bottom;transform-origin:bottom;
+ -webkit-animation:eq 0.9s ease-in-out infinite alternate;animation:eq 0.9s ease-in-out infinite alternate}
+body.paused #eq span{-webkit-animation-play-state:paused;animation-play-state:paused;opacity:.25}
+@-webkit-keyframes eq{from{-webkit-transform:scaleY(.18)}to{-webkit-transform:scaleY(1)}}
+@keyframes eq{from{transform:scaleY(.18)}to{transform:scaleY(1)}}
+.faderRow{display:flex;justify-content:space-around;width:100%;padding:2px 6px}
+.fader{position:relative;width:8px;height:116px;border-radius:4px;
+ background:linear-gradient(180deg,rgba(255,255,255,.30),rgba(255,255,255,.12));
+ box-shadow:inset 0 0 4px rgba(0,0,0,.8)}
+.fader:before{content:"";position:absolute;left:-15px;right:-15px;top:0;bottom:0;opacity:.5;
+ background:repeating-linear-gradient(180deg,rgba(255,255,255,.30) 0,rgba(255,255,255,.30) 2px,rgba(255,255,255,0) 2px,rgba(255,255,255,0) 16px)}
+.faderCap{margin-top:-10px;transition:top .3s;position:absolute;left:50%;width:50px;height:19px;margin-left:-25px;border-radius:5px;z-index:1;
+ background:linear-gradient(180deg,#46466a,#14142a);border:1px solid rgba(255,255,255,.38);
+ box-shadow:0 8px 18px rgba(0,0,0,.7)}
+.faderCap:after{content:"";position:absolute;left:5px;right:5px;top:50%;height:3px;margin-top:-2px;border-radius:2px;
+ background:#ff2e88;box-shadow:0 0 9px rgba(255,46,136,.95)}
+.fader.r .faderCap:after{background:#00d1ff;box-shadow:0 0 9px rgba(0,209,255,.95)}
+.xWrap{width:88%;padding:8px 0 6px}
+.xFader{position:relative;height:8px;border-radius:4px;
+ background:linear-gradient(90deg,rgba(255,46,136,.75),rgba(180,77,255,.45),rgba(0,209,255,.75));
+ box-shadow:inset 0 0 4px rgba(0,0,0,.8),0 0 12px rgba(180,77,255,.35)}
+.xCap{transition:left .3s linear;position:absolute;top:50%;width:19px;height:36px;margin:-18px 0 0 -10px;border-radius:5px;
+ background:linear-gradient(90deg,#46466a,#14142a);border:1px solid rgba(255,255,255,.38);
+ box-shadow:0 8px 18px rgba(0,0,0,.7)}
+.xCap:after{content:"";position:absolute;top:5px;bottom:5px;left:50%;width:3px;margin-left:-2px;border-radius:2px;
+ background:#fff;box-shadow:0 0 9px rgba(255,255,255,.9)}
+/* ---------- lyrics / chrome ---------- */
+#lyrics{position:fixed;left:13vw;right:13vw;top:134px;bottom:calc(38vmin + 238px);overflow:hidden;text-align:center;z-index:2;
+ -webkit-mask-image:linear-gradient(transparent,#000 12%,#000 88%,transparent);
+ mask-image:linear-gradient(transparent,#000 12%,#000 88%,transparent)}
+#lineWrap{transition:-webkit-transform .65s cubic-bezier(.22,1,.36,1);transition:transform .65s cubic-bezier(.22,1,.36,1);
+ padding-top:20vh;padding-bottom:20vh}
+.line{padding:13px 20px;overflow-wrap:break-word;word-break:break-word;opacity:.42;transition:opacity .45s,-webkit-transform .45s;transition:opacity .45s,transform .45s}
+.line .orig{font-size:42px;font-weight:700;line-height:1.28}
+.line .translit{font-size:28px;color:#ffd166;margin-top:5px}
+.line .trans{font-size:26px;color:#9fd8ff;margin-top:3px}
+.line.active{opacity:1;-webkit-transform:scale(1.05);transform:scale(1.05)}
+.line.active .orig{text-shadow:0 0 30px rgba(255,46,136,.85)}
+.line.near{opacity:.65}
+.line.noLyrics{opacity:1}
+.line.noLyrics .orig{font-size:76px;color:rgba(255,255,255,.32);text-shadow:0 0 46px rgba(180,77,255,.65)}
+#progress{transition:-webkit-transform .25s linear;transition:transform .25s linear;position:fixed;left:0;bottom:0;height:5px;width:100%;z-index:4;-webkit-transform-origin:left;transform-origin:left;-webkit-transform:scaleX(0);transform:scaleX(0);will-change:transform;
+ background:linear-gradient(92deg,#ff2e88,#b44dff,#00d1ff);box-shadow:0 0 16px rgba(255,46,136,.8)}
+#settings{position:fixed;left:50%;top:50%;width:94vw;max-width:980px;max-height:94vh;overflow:auto;box-sizing:border-box;
+ -webkit-transform:translate(-50%,-50%);transform:translate(-50%,-50%);
+ background:rgba(13,13,28,.97);border:1px solid rgba(255,255,255,.16);border-radius:28px;
+ padding:34px 38px;display:none;z-index:10;text-align:left;
+ box-shadow:0 40px 100px rgba(0,0,0,.8),0 0 50px rgba(180,77,255,.35)}
+#settings h2{margin:0 0 18px;font-size:34px;letter-spacing:2px;text-align:center}
+#settings .lbl{font-size:20px;color:rgba(255,255,255,.65);margin:14px 0 8px}
+#settings input{width:100%;box-sizing:border-box;font-size:30px;padding:15px;border-radius:15px;border:2px solid #ff2e88;
+ background:#050510;color:#fff;text-align:center;outline:none}
+#settings input:focus{border-color:#00d1ff;box-shadow:0 0 24px rgba(0,209,255,.45)}
+#settings .hint{text-align:center;color:rgba(255,255,255,.65);font-size:21px;margin-top:16px}
+#settings ol{font-size:21px;line-height:1.45;color:rgba(255,255,255,.88);margin:20px 10px 4px;padding-left:34px}
+#settings code{color:#00d1ff;overflow-wrap:break-word}
+#pinMsg{display:none;font-size:23px;line-height:1.4;color:#ffd166;margin-top:16px;text-align:center;white-space:pre-line}
+#conn{position:fixed;top:30px;right:38px;z-index:11;font-size:21px;font-weight:600;
+ padding:10px 18px;border-radius:999px;background:rgba(13,13,28,.82);
+ border:1px solid rgba(255,255,255,.18);color:#ffd166;max-width:30vw;
+ white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#conn.ok{color:#5dff9d;border-color:rgba(93,255,157,.45)}
+#conn.bad{color:#ff6b81;border-color:rgba(255,107,129,.5)}
+#connDetail{position:fixed;left:50%;top:134px;width:92vw;max-width:1120px;-webkit-transform:translateX(-50%);transform:translateX(-50%);box-sizing:border-box;z-index:9;display:none;
+ font-size:25px;line-height:1.45;padding:20px 28px;border-radius:22px;text-align:center;
+ background:rgba(28,10,20,.94);border:1px solid rgba(255,107,129,.55);color:#ffe3e9;
+ box-shadow:0 24px 70px rgba(0,0,0,.75);white-space:pre-line}
+#connDetail.warn{background:rgba(28,22,8,.94);border-color:rgba(255,209,102,.55);color:#fff3d6}
+#nextUp{position:fixed;top:30px;left:38px;z-index:11;font-size:21px;font-weight:600;padding:10px 18px;border-radius:999px;background:rgba(13,13,28,.82);border:1px solid rgba(0,209,255,.35);color:#9fd8ff;max-width:30vw;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:none}
+@media(max-width:1500px){
+ #title{font-size:38px;top:18px;letter-spacing:6px;text-indent:6px}
+ #song{font-size:26px;top:72px;padding:0 14vw}
+ #conn{top:22px;right:26px;font-size:17px;padding:8px 14px;max-width:26vw}
+ #nextUp{top:22px;left:26px;font-size:17px;padding:8px 14px;max-width:26vw}
+ #lyrics{top:116px}
+ .line .orig{font-size:37px}.line .translit{font-size:25px}.line .trans{font-size:23px}
+ #connDetail{top:116px}
+}
+@media(max-height:820px){
+ #title{font-size:32px;top:14px}
+ #song{font-size:23px;top:60px}
+ #lyrics{top:98px;bottom:calc(32vmin + 186px)}
+ .line{padding:9px 16px}.line .orig{font-size:33px}.line .translit{font-size:22px}.line .trans{font-size:20px}
+ .line.noLyrics .orig{font-size:58px}
+ #deck{padding:18px 24px 14px;bottom:2.2vh}
+ .disc{width:32vmin;height:32vmin}
+ .platterWrap{padding:12px}
+ .pads{margin-top:13px}.pad{height:27px;margin-bottom:7px}
+ #mixer{width:24vmin;margin:0 18px}
+ .knob{width:30px;height:30px}.knob:after{height:10px}
+ .seg{width:12px;height:6px}
+ .knob.big{width:36px;height:36px}.knob.big:after{height:12px}
+ #eq{height:32px}#eq span{height:29px}
+ .fader{height:84px}.faderCap{width:42px;margin-left:-21px}
+ .xCap{height:30px;margin-top:-15px}
+ #connDetail{top:98px;font-size:21px}
+ #status{font-size:22px;bottom:22px}
+}
+@media(max-height:600px){
+ #title{font-size:26px;top:10px;letter-spacing:4px;text-indent:4px}
+ #song{font-size:20px;top:48px}
+ #lyrics{top:82px;bottom:calc(29vmin + 158px)}
+ .line .orig{font-size:27px}.line .translit{font-size:19px}.line .trans{font-size:17px}
+ #deck{padding:14px 18px 10px}
+ .disc{width:29vmin;height:29vmin}
+ .platterWrap{padding:10px}
+ .pads{margin-top:10px}.pad{height:21px;margin-bottom:6px;border-radius:7px}
+ .knob{width:24px;height:24px;margin:4px 0 2px}.knobLbl{display:none}
+ .vuWrap{padding-top:5px}.seg{height:5px;margin-top:3px}
+ .knob.big{width:28px;height:28px}.knob.big:after{height:9px}
+ #eq{height:24px}#eq span{height:21px}
+ .fader{height:58px}.faderCap{width:36px;height:15px;margin-left:-18px}
+ .xWrap{padding:5px 0 3px}.xCap{height:24px;margin-top:-12px}
+ #conn{top:14px;right:16px;font-size:14px;padding:7px 12px}
+ #nextUp{top:14px;left:16px;font-size:14px;padding:7px 12px}
+ #connDetail{top:82px;font-size:17px}
+ #status{font-size:18px;bottom:16px;padding:13px 18px}
+ #settings{padding:22px 28px}
+ #settings h2{font-size:27px;margin-bottom:10px}
+ #settings .lbl{font-size:17px;margin:9px 0 6px}
+ #settings input{font-size:23px;padding:10px}
+ #settings ol{font-size:18px;line-height:1.38;margin:13px 6px 2px}
+ #settings .hint{font-size:18px;margin-top:11px}
+ #pinMsg{font-size:19px;margin-top:11px}
+}
+@media(max-width:1100px) and (min-height:601px){
+ .disc{width:30vw;height:30vw}
+ #mixer{width:19vw;margin:0 12px;padding:2px 10px 0}
+ #deck{padding:20px 20px 16px}
+ #lyrics{left:6vw;right:6vw;bottom:calc(30vw + 196px)}
+ .knob{width:30px;height:30px}
+ .fader{height:90px}
+}
+@media(max-width:720px){
+ #title{top:58px;font-size:27px;letter-spacing:4px;text-indent:4px}
+ #song{top:102px;font-size:21px;padding:0 20px}
+ #conn{top:14px;right:12px;font-size:13px;padding:7px 11px;max-width:45vw}
+ #nextUp{top:14px;left:12px;font-size:13px;padding:7px 11px;max-width:45vw}
+ .disc{width:27vw;height:27vw}
+ #deck{padding:16px 14px 12px;border-radius:22px;max-width:calc(100vw - 24px);box-sizing:border-box}
+ .platterWrap{padding:10px}
+ #mixer{width:18vw;margin:0 8px;padding:0 6px}
+ .knob{width:23px;height:23px}.knobLbl{display:none}
+ .seg{width:9px;height:5px}
+ #eq{height:26px}#eq span{width:4px;height:23px;margin:0 1px}
+ .fader{height:66px}.faderCap{width:34px;margin-left:-17px}
+ .pads{margin-top:11px}.pad{height:23px;margin-bottom:6px;border-radius:7px}
+ #lyrics{left:5vw;right:5vw;top:142px;bottom:calc(30vw + 168px)}
+ .line .orig{font-size:28px}.line .translit{font-size:20px}.line .trans{font-size:18px}
+ #connDetail{top:142px;font-size:17px}
+ #status{font-size:18px;bottom:18px}
+}
+@media(max-width:720px) and (max-height:600px){
+ #title{top:50px;font-size:23px}
+ #song{top:86px;font-size:18px}
+ #lyrics{top:120px}
+ #connDetail{top:120px}
+}
+body.hidden .disc,body.hidden .shine,body.hidden .jogRing,body.hidden #eq span,body.hidden .seg,body.hidden .pad.lit{-webkit-animation-play-state:paused;animation-play-state:paused}
+@media(prefers-reduced-motion:reduce){.disc,.shine,.jogRing,#eq span,.seg,.pad.lit{-webkit-animation:none;animation:none}}
+</style></head><body class="paused idle">
+<div id="bg"></div>
+<div id="deck"><div class="deckSide" id="sideL"><div class="platterWrap"><div class="jogRing"></div><div id="discL" class="disc"><div class="marker"></div></div><div class="shine"></div></div><div class="pads"><div class="pad lit" style="-webkit-animation-delay:-0.00s;animation-delay:-0.00s"></div><div class="pad"></div><div class="pad alt"></div><div class="pad lit" style="-webkit-animation-delay:-0.57s;animation-delay:-0.57s"></div><div class="pad"></div><div class="pad alt lit" style="-webkit-animation-delay:-0.95s;animation-delay:-0.95s"></div><div class="pad"></div><div class="pad"></div></div></div><div id="mixer"><div class="knobRow"><div class="knobCol l"><div class="knob" style="-webkit-transform:rotate(38deg);transform:rotate(38deg)"></div><div class="knob" style="-webkit-transform:rotate(-22deg);transform:rotate(-22deg)"></div><div class="knob" style="-webkit-transform:rotate(55deg);transform:rotate(55deg)"></div></div><div class="vuCol"><div class="knob big" id="knobMaster" style="-webkit-transform:rotate(24deg);transform:rotate(24deg)"></div><div class="vuWrap"><div class="vu"><div class="seg" style="-webkit-animation-delay:-0.00s;animation-delay:-0.00s"></div><div class="seg" style="-webkit-animation-delay:-0.09s;animation-delay:-0.09s"></div><div class="seg" style="-webkit-animation-delay:-0.18s;animation-delay:-0.18s"></div><div class="seg" style="-webkit-animation-delay:-0.27s;animation-delay:-0.27s"></div><div class="seg" style="-webkit-animation-delay:-0.36s;animation-delay:-0.36s"></div><div class="seg" style="-webkit-animation-delay:-0.45s;animation-delay:-0.45s"></div><div class="seg" style="-webkit-animation-delay:-0.54s;animation-delay:-0.54s"></div><div class="seg" style="-webkit-animation-delay:-0.63s;animation-delay:-0.63s"></div></div><div class="vu"><div class="seg" style="-webkit-animation-delay:-0.31s;animation-delay:-0.31s"></div><div class="seg" style="-webkit-animation-delay:-0.40s;animation-delay:-0.40s"></div><div class="seg" style="-webkit-animation-delay:-0.49s;animation-delay:-0.49s"></div><div class="seg" style="-webkit-animation-delay:-0.58s;animation-delay:-0.58s"></div><div class="seg" style="-webkit-animation-delay:-0.67s;animation-delay:-0.67s"></div><div class="seg" style="-webkit-animation-delay:-0.76s;animation-delay:-0.76s"></div><div class="seg" style="-webkit-animation-delay:-0.85s;animation-delay:-0.85s"></div><div class="seg" style="-webkit-animation-delay:-0.94s;animation-delay:-0.94s"></div></div></div></div><div class="knobCol r"><div class="knob" style="-webkit-transform:rotate(-40deg);transform:rotate(-40deg)"></div><div class="knob" style="-webkit-transform:rotate(26deg);transform:rotate(26deg)"></div><div class="knob" style="-webkit-transform:rotate(12deg);transform:rotate(12deg)"></div></div></div><div id="eq"></div><div class="faderRow"><div class="fader"><div class="faderCap" id="faderVol" style="top:20%"></div></div><div class="fader r"><div class="faderCap" id="faderOff" style="top:50%"></div></div></div><div class="xWrap"><div class="xFader"><div class="xCap" id="xCap" style="left:0%"></div></div></div></div><div class="deckSide" id="sideR"><div class="platterWrap"><div class="jogRing"></div><div id="discR" class="disc"><div class="marker"></div></div><div class="shine"></div></div><div class="pads"><div class="pad"></div><div class="pad lit" style="-webkit-animation-delay:-0.19s;animation-delay:-0.19s"></div><div class="pad alt"></div><div class="pad"></div><div class="pad lit" style="-webkit-animation-delay:-0.76s;animation-delay:-0.76s"></div><div class="pad alt"></div><div class="pad lit" style="-webkit-animation-delay:-1.14s;animation-delay:-1.14s"></div><div class="pad"></div></div></div></div>
+<div id="title">LA DISCOTECA</div><div id="song"></div>
+<div id="lyrics"><div id="lineWrap"></div></div>
+<div id="status" aria-live="polite"></div>
+<div id="progress"></div>
+<div id="conn">Checking server…</div><div id="nextUp"></div>
+<div id="connDetail" aria-live="polite"></div>
+<div id="settings"><h2>Server</h2>
+<div class="lbl">Server address</div>
+<input id="serverInput" type="text" aria-label="Server address" placeholder="https://&lt;name&gt;.ts.net" autocomplete="off" autocapitalize="off" spellcheck="false">
+<div class="lbl">Server PIN (only if the server has one)</div>
+<input id="pinInput" type="password" aria-label="Server PIN" placeholder="PIN" autocomplete="off" autocapitalize="off" spellcheck="false">
+<div id="pinMsg"></div>
+<ol>
+<li>Wake the Chromebook; make sure the server and Tailscale Funnel are running on it.</li>
+<li>Enter the https Funnel address above, e.g. <code>https://&lt;name&gt;.ts.net</code> — no port, no path. A LAN <code>http://</code> address may be blocked by this https page (mixed content).</li>
+<li>If the server has a PIN, enter the same PIN. It is remembered on this TV only.</li>
+<li>Test on a phone first: <code>&lt;server-address&gt;/health</code> should show <code>"ok": true</code>. A web page or login screen there means the Funnel points at the wrong thing.</li>
+<li>Controller: <code>https://mathurmaster47.github.io/La_Discoteca/controller.html</code></li>
+</ol>
+<div class="hint">▲▼ = move between boxes · Enter = save both · Back = close</div></div>
+<audio id="audio"></audio>
+<script>
+var SERVER='',PIN='',healthOk=null,pinRequired=false,pinValidated=false,pinBlocked=false;
+var healthBusy=false,pollBusy=false,reportBusy=false,storageOk=true,lastConnSig='';
+var pinPromptShown=false,settingsAutoOpened=false,pollFails=0,autoplayBlocked=false,audioErrorFor='';
+function el(id){return document.getElementById(id)}
+function esc(s){return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;')}
+function lsGet(k){try{return localStorage.getItem(k)}catch(e){storageOk=false;return null}}
+function lsSet(k,v){try{localStorage.setItem(k,v);return true}catch(e){storageOk=false;return false}}
+function lsDel(k){try{localStorage.removeItem(k)}catch(e){storageOk=false}}
+function normalizeServer(v){
+  v=String(v||'').replace(/^\s+|\s+$/g,'').replace(/^["']+|["']+$/g,'').replace(/\s+/g,'');
+  v=v.replace(/\/(health|state|controller\.html|index\.html)\/?$/,'').replace(/\/+$/,'');
+  if(v&&v.indexOf('http://')!==0&&v.indexOf('https://')!==0){
+    v=(/\.ts\.net(:[0-9]+)?$/.test(v)?'https://':'http://')+v;
+  }
+  return v;
+}
+function validServer(v){
+  var m=/^https?:\/\/(\[[0-9a-fA-F:]+\]|[A-Za-z0-9.\-]+)(:([0-9]+))?$/.exec(v||'');
+  if(!m)return false;
+  if(m[3]&&(+m[3]<1||+m[3]>65535))return false;
+  return true;
+}
+function serverHost(){
+  var m=/^https?:\/\/(\[[^\]]+\]|[^:\/]+)/.exec(SERVER||'');
+  return m?m[1].toLowerCase():'';
+}
+function isMixed(){
+  if(window.location.protocol!=='https:'||SERVER.indexOf('http://')!==0)return false;
+  var h=serverHost();
+  return h!=='localhost'&&h!=='127.0.0.1'&&h!=='[::1]';
+}
+function queryParam(name){
+  var q=window.location.search.replace(/^\?/,'').split('&');
+  for(var i=0;i<q.length;i++){
+    var eq=q[i].indexOf('=');
+    var k=eq<0?q[i]:q[i].slice(0,eq),val=eq<0?'':q[i].slice(eq+1);
+    try{
+      if(decodeURIComponent(k)===name)return decodeURIComponent(val.replace(/\+/g,' '));
+    }catch(e){/* malformed % in URL: ignore that pair, never crash */}
+  }
+  return '';
+}
+function pinKey(){return 'ladiscoteca_pin:'+SERVER}
+function loadPin(){
+  PIN='';
+  if(!SERVER)return;
+  PIN=lsGet(pinKey())||'';
+}
+function storePin(){
+  if(!SERVER)return;
+  if(PIN){lsSet(pinKey(),PIN);}
+  else{lsDel(pinKey());}
+}
+(function resolveServer(){
+  var fromUrl=normalizeServer(queryParam('server'));
+  if(fromUrl&&validServer(fromUrl)){SERVER=fromUrl;lsSet('ladiscoteca_server',SERVER);}
+  else{
+    SERVER=normalizeServer(lsGet('ladiscoteca_server')||'');
+    if(SERVER&&!validServer(SERVER))SERVER='';
+  }
+  if((window.location.protocol==='http:'||window.location.protocol==='https:')&&
+     !/\.github\.io$/i.test(window.location.hostname)&&
+     (window.location.pathname==='/tv'||window.location.pathname==='/tv.html')){
+    /* Served by the server itself at /tv: own origin is the server. */
+    if(!fromUrl||!validServer(fromUrl))SERVER=window.location.protocol+'//'+window.location.host;
+  }
+  loadPin();
+  var pinFromUrl=queryParam('pin');
+  if(pinFromUrl){
+    PIN=pinFromUrl;storePin();
+    try{
+      var rest=window.location.search.replace(/^\?/,'').split('&').filter(function(p){
+        return p&&p.split('=')[0]!=='pin';
+      });
+      window.history.replaceState(null,'',window.location.pathname+(rest.length?'?'+rest.join('&'):''));
+    }catch(e){}
+  }
+})();
+/* ---------- connection status + classified errors ---------- */
+function setConn(cls,text,detail,detailCls){
+  var sig=cls+'|'+text+'|'+(detail||'')+'|'+(detailCls||'');
+  if(sig===lastConnSig)return;
+  lastConnSig=sig;
+  var c=el('conn');c.className=cls;c.textContent=text;
+  var d=el('connDetail');
+  if(detail&&!settingsOpen){d.style.display='block';d.className=detailCls||'';d.textContent=detail;}
+  else{d.style.display='none';d.textContent=detail||'';d.className=detailCls||'';}
+}
+function refreshConnDetail(){
+  var d=el('connDetail');
+  d.style.display=(d.textContent&&!settingsOpen)?'block':'none';
+}
+function mixedError(){
+  return {kind:'mixed',title:'Blocked: https page, http server (mixed content)',
+    fix:'This TV page is https but the server address is http, so the browser blocks it before it even tries.\n'+
+        'Fix: press OK and enter the https Funnel address (https://<name>.ts.net) instead of the LAN http address.'};
+}
+function unreachableError(){
+  return {kind:'unreachable',title:'Cannot reach the server',
+    fix:'Cannot reach '+SERVER+'.\nThe browser cannot tell whether this is a wrong address (DNS), a refused connection, or a block — they all look the same from here.\n'+
+        'Check: 1. Address is exactly right (press OK).  2. Chromebook is awake, server running, Funnel on.  3. Open '+SERVER+'/health on a phone — if that fails, fix that first.'};
+}
+function timeoutError(ms){
+  return {kind:'timeout',title:'Server took too long to answer',
+    fix:'The server took over '+Math.round(ms/1000)+' seconds to answer: the Chromebook may be asleep, the server or Funnel may be hung, or the Wi-Fi is weak.\n'+
+        'Wake the Chromebook — this screen retries by itself. If it keeps timing out, restart the server and Funnel.'};
+}
+function httpError(status,data){
+  var serverMsg=(data&&(data.error||data.message))?String(data.error||data.message):'';
+  if(status===401)return {kind:'pin',status:status,serverError:serverMsg,
+    title:serverMsg==='wrong pin'?'Wrong PIN':'PIN needed',
+    fix:serverMsg==='wrong pin'
+      ?'The server rejected the PIN saved on this TV.\nPress OK and enter the correct PIN.'
+      :'This server is PIN-protected.\nPress OK and enter the PIN — it is remembered on this TV.'};
+  if(status===404)return {kind:'http',status:status,serverError:serverMsg,
+    title:'Server answered, but not found (404)',
+    fix:'Something is listening at '+SERVER+', but it is not the La Discoteca server (or it is a very old version).\n'+
+        'Fix: press OK and check the address; check the Funnel points at the port the server printed when it started.'};
+  if(status===502||status===503||status===504)return {kind:'http',status:status,serverError:serverMsg,
+    title:'Funnel is up, but the server behind it is not ('+status+')',
+    fix:'The Funnel answered, so the address and network are fine — the La Discoteca server itself is stopped, asleep, or on a different port.\n'+
+        'Fix: wake the Chromebook and (re)start the server, then check the Funnel target port.'};
+  if(status>=500)return {kind:'http',status:status,serverError:serverMsg,
+    title:'Server error ('+status+')'+(serverMsg?': '+serverMsg:''),
+    fix:'The server itself hit an error.\nFix: look at the server window on the Chromebook and restart the server if needed.'};
+  return {kind:'http',status:status,serverError:serverMsg,
+    title:'Server refused the request ('+status+')'+(serverMsg?': '+serverMsg:''),
+    fix:'Fix: check the server address (press OK). If it keeps happening, restart the server on the Chromebook.'};
+}
+function notJsonError(status,looksHtml){
+  if(looksHtml)return {kind:'html',status:status,title:'That address served a web page, not La Discoteca',
+    fix:'Something at '+SERVER+' answered with a web page (a login screen, router page, or another service), not the La Discoteca server.\n'+
+        'Fix: press OK and check the address; check the Funnel points at the La Discoteca server port. '+SERVER+'/health on a phone should show "ok": true, not a web page.'};
+  return {kind:'badjson',status:status,title:'Server answered with something unreadable',
+    fix:'The reply from '+SERVER+' was not La Discoteca data, so that address is probably a different service.\n'+
+        'Fix: press OK and check the address and Funnel target port.'};
+}
+function apiFetch(path,opts,timeoutMs){
+  opts=opts||{};timeoutMs=timeoutMs||8000;
+  if(!SERVER)return Promise.reject({kind:'noserver',title:'No server set',
+    fix:'Press OK and enter the server address.'});
+  if(isMixed())return Promise.reject(mixedError());
+  var headers={},k;
+  if(opts.headers)for(k in opts.headers)headers[k]=opts.headers[k];
+  if(PIN)headers['X-Discoteca-Pin']=PIN;
+  var init={method:opts.method||'GET',headers:headers};
+  if(opts.body!==undefined)init.body=opts.body;
+  var timedOut=false,controller=null,timer=null;
+  if(typeof AbortController!=='undefined'){
+    try{controller=new AbortController();init.signal=controller.signal;}catch(e){controller=null;}
+  }
+  var fetchPromise;
+  try{fetchPromise=fetch(SERVER+path,init);}
+  catch(e){return Promise.reject(unreachableError());}
+  var reqServer=SERVER,reqPin=PIN;
+  var raced=new Promise(function(resolve,reject){
+    timer=setTimeout(function(){
+      timedOut=true;
+      if(controller){try{controller.abort();}catch(e){}}
+      reject(timeoutError(timeoutMs));
+    },timeoutMs);
+    /* Race the body read too: headers can arrive then the body hang (Funnel
+       drop / sleep), which would otherwise wedge pollBusy/healthBusy. */
+    fetchPromise.then(function(r){
+      r.text().then(function(text){resolve({r:r,text:text});},reject);
+    },reject);
+  });
+  return raced.then(function(o){
+    var r=o.r,text=o.text;
+    return Promise.resolve().then(function(){
+      clearTimeout(timer);
+      var ctype='';
+      try{ctype=r.headers.get('content-type')||'';}catch(e){}
+      var trimmed=String(text||'').replace(/^\s+/,'');
+      var looksHtml=ctype.indexOf('text/html')>=0||trimmed.charAt(0)==='<';
+      var data=null;
+      try{data=JSON.parse(text);}catch(e){data=null;}
+      if(r.status===401){
+        var pinErr=httpError(401,data);
+        if(SERVER===reqServer&&PIN===reqPin)handlePin401(pinErr);
+        throw pinErr;
+      }
+      if(!r.ok){
+        if(r.status<500&&data===null&&looksHtml)throw notJsonError(r.status,true);
+        throw httpError(r.status,data);
+      }
+      if(data===null)throw notJsonError(r.status,looksHtml);
+      return data;
+    });
+  },function(err){
+    clearTimeout(timer);
+    if(err&&err.kind)throw err;
+    if(timedOut||(err&&err.name==='AbortError'))throw timeoutError(timeoutMs);
+    throw unreachableError();
+  });
+}
+/* The audio element cannot send headers, so the PIN rides in the URL for
+   /audio (the server accepts ?pin= there). Only ever add it to our own
+   server's URLs, never to a foreign absolute URL. */
+function withPin(url){
+  if(!PIN||!url)return url;
+  var isOurs=url.charAt(0)==='/'||url.indexOf(SERVER+'/')===0;
+  if(!isOurs)return url;
+  return url+(url.indexOf('?')>=0?'&':'?')+'pin='+encodeURIComponent(PIN);
+}
+function absoluteUrl(url){
+  if(!url)return '';
+  if(url.indexOf('http://')===0||url.indexOf('https://')===0)return url;
+  return SERVER+(url.charAt(0)==='/'?url:'/'+url);
+}
+/* ---------- PIN + settings ---------- */
+var settingsOpen=false;
+function showPinMsg(text){
+  var m=el('pinMsg');
+  m.style.display=text?'block':'none';
+  m.textContent=text||'';
+}
+function setChromeVisible(v){
+  var ids=['conn','nextUp','status','eq'];
+  for(var i=0;i<ids.length;i++)el(ids[i]).style.visibility=v?'':'hidden';
+}
+function openSettings(focusPin){
+  settingsOpen=true;
+  setChromeVisible(false);
+  el('serverInput').value=SERVER;
+  el('pinInput').value=PIN;
+  el('settings').style.display='block';
+  refreshConnDetail();
+  var target=focusPin?el('pinInput'):el('serverInput');
+  try{target.focus();target.select();}catch(e){}
+}
+function closeSettings(){
+  settingsOpen=false;
+  setChromeVisible(true);
+  el('settings').style.display='none';
+  showPinMsg('');
+  refreshConnDetail();
+}
+function promptForPin(err){
+  setConn('bad','● '+err.title+' — press OK',err.fix);
+  if(!pinPromptShown&&!settingsOpen){
+    pinPromptShown=true;
+    showPinMsg(err.fix+(storageOk?'':'\nNote: this TV will not remember the PIN, so you may be asked again.'));
+    openSettings(true);
+  }else if(settingsOpen){
+    showPinMsg(err.fix);
+  }
+}
+function handlePin401(err){
+  pinRequired=true;pinValidated=false;pinBlocked=true;
+  promptForPin(err);
+}
+function saveSettings(){
+  var v=normalizeServer(el('serverInput').value);
+  if(!v){
+    showPinMsg('Type the server address first — the https Funnel address, e.g. https://<name>.ts.net');
+    try{el('serverInput').focus();}catch(e){}
+    return;
+  }
+  if(!validServer(v)){
+    showPinMsg('That address does not look right: '+v+'\nUse just the address with no path after it, e.g. https://<name>.ts.net or http://<server-ip>:8080.');
+    try{el('serverInput').focus();el('serverInput').select();}catch(e){}
+    return;
+  }
+  var serverChanged=v!==SERVER;
+  var newPin=el('pinInput').value.replace(/^\s+|\s+$/g,'');
+  var pinChanged=newPin!==PIN;
+  SERVER=v;PIN=newPin;
+  healthOk=null;pinValidated=false;pinBlocked=false;pinPromptShown=false;pollFails=0;
+  lsSet('ladiscoteca_server',SERVER);
+  storePin();
+  if(serverChanged||pinChanged){
+    /* Force the current song to reload so its audio URL carries the new PIN. */
+    currentKey=null;endedKey=null;currentInstance=null;lastSeq=-1;seqInitialized=false;sawDisconnect=false;lyricsToken++;audioErrorFor='';wantPlay=false;audio.pause();audio.removeAttribute('src');audio.load();lines=[];renderLyrics();el('song').textContent='';
+  }
+  closeSettings();
+  checkHealth();poll();
+  if(audio.ended&&currentId)reportEnded(currentId,1,currentInstance);
+}
+function checkHealth(){
+  if(!SERVER){
+    healthOk=null;
+    setConn('','No server set — press OK',
+      'No server is set on this TV yet.\nPress OK and enter the https Funnel address of the Chromebook server.');
+    if(!settingsOpen&&!settingsAutoOpened){settingsAutoOpened=true;openSettings(false);}
+    return;
+  }
+  if(isMixed()){
+    healthOk=false;
+    var me=mixedError();
+    setConn('bad','● '+me.title,me.fix);
+    return;
+  }
+  if(healthBusy)return;
+  healthBusy=true;
+  var snap=SERVER+'|'+PIN;
+  apiFetch('/health',{},6000).then(function(d){
+    healthBusy=false;
+    if(snap!==SERVER+'|'+PIN){checkHealth();return;} /* settings changed mid-flight */
+    if(!d||d.ok!==true){
+      healthOk=false;
+      setConn('bad','● That is not a healthy La Discoteca server',
+        'Something at '+SERVER+' answered, but did not say "ok": true.\nFix: press OK and check the address and Funnel target port.');
+      return;
+    }
+    if(d.service&&d.service!=='la-discoteca'){
+      healthOk=false;
+      setConn('bad','● Wrong service at that address',
+        'Something else ("'+d.service+'") is answering at '+SERVER+', not La Discoteca.\nFix: press OK and check the address; check the Funnel target port.');
+      return;
+    }
+    healthOk=true;
+    pinRequired=!!d.pin_required;
+    if(!pinRequired&&pinBlocked){pinBlocked=false;pinPromptShown=false;poll();}
+    if(pinRequired&&!PIN){
+      pinBlocked=true;
+      promptForPin(httpError(401,{error:'pin required'}));
+      return;
+    }
+    if(pinBlocked)return; /* keep the PIN prompt; do not claim Connected */
+    var missing=[];
+    if(d.deps){
+      if(d.deps.yt_dlp===false)missing.push('yt-dlp (downloading)');
+      if(d.deps.ffmpeg===false)missing.push('ffmpeg (audio)');
+      if(d.deps.demucs===false)missing.push('Demucs (karaoke vocal strip)');
+      if(d.deps.faster_whisper===false&&d.deps.whisper===false)missing.push('Whisper (lyrics fallback)');
+    }
+    if(pinRequired&&PIN&&!pinValidated&&!pinBlocked){
+      setConn('','● Connected — checking PIN…');
+    }else if(missing.length){
+      setConn('ok','● Connected — '+SERVER,
+        'Connected, but the server is missing: '+missing.join(', ')+'.\nSongs may fail until that is installed on the Chromebook.','warn');
+    }else{
+      setConn('ok','● Connected — '+SERVER);
+    }
+  },function(err){
+    healthBusy=false;
+    if(snap!==SERVER+'|'+PIN){checkHealth();return;}
+    healthOk=false;
+    sawDisconnect=true;
+    if(err.kind==='pin')return; /* promptForPin already showed it */
+    setConn('bad','● '+err.title+' — press OK for setup',err.fix);
+  });
+}
+/* ---------- playback ---------- */
+var audio=el('audio');
+var lines=[],synced=false,currentKey=null,currentId=null,currentInstance=null,lastSeq=-1,endedKey=null;
+var manualOffset=0,lastIdx=-2,lyricsToken=0,wantPlay=false,pendingSeek=null,lineNodes=[];
+var seqInitialized=false;
+var lyricsOffset=0,offsetBusy=false; /* seconds; + = lyrics earlier */
+var serverStatus='',serverMessage='',localStatus=null,sawDisconnect=false,lastNextUp='',lastStatusSig='__';
+function setStatus(text,cls){
+  var sig=(cls||'')+'|'+(text||'');
+  if(sig===lastStatusSig)return;
+  lastStatusSig=sig;
+  var s=el('status');
+  el('eq').style.opacity=text?'0':'';
+  if(!text){s.className='';s.textContent='';return;}
+  s.className=cls||'info';
+  s.textContent=text;
+}
+function renderStatus(){
+  if(serverStatus==='error'){
+    setStatus((serverMessage||'Something went wrong')+
+      '\nOn the controller, check the link and press Play again. If every song fails, restart the server on the Chromebook.','err');
+    return;
+  }
+  if(serverStatus==='processing'){
+    setStatus((serverMessage||'Preparing…')+
+      '\nWorking on the Chromebook — this can take a few minutes. The song starts by itself.','proc');
+    return;
+  }
+  if(autoplayBlocked&&wantPlay){
+    setStatus('Press OK on the remote to start the sound.','info');
+    return;
+  }
+  if(localStatus&&Date.now()<localStatus.until){
+    setStatus(localStatus.text,localStatus.cls);
+    return;
+  }
+  localStatus=null;
+  setStatus('');
+}
+function setLocalStatus(text,cls,ms){
+  localStatus={text:text,cls:cls||'info',until:Date.now()+(ms||8000)};
+  renderStatus();
+}
+(function(){var h='';for(var i=0;i<9;i++){h+='<span style="-webkit-animation-delay:-'+(i*0.07)+'s;animation-delay:-'+(i*0.07)+'s"></span>';}el('eq').innerHTML=h;})();
+function renderLyrics(){
+  var html='';
+  for(var i=0;i<lines.length;i++){
+    html+='<div class="line" id="line'+i+'"><div class="orig">'+esc(lines[i].text)+'</div>';
+    if(lines[i].transliteration)html+='<div class="translit">'+esc(lines[i].transliteration)+'</div>';
+    if(lines[i].translation)html+='<div class="trans">'+esc(lines[i].translation)+'</div>';
+    html+='</div>';
+  }
+  el('lineWrap').innerHTML=html||'<div class="line noLyrics"><div class="orig">&#9834;</div></div>';
+  lineNodes=[];for(var j=0;j<lines.length;j++)lineNodes.push(el('line'+j));
+  if(!lines.length){
+    el('lineWrap').style.webkitTransform='translateY(0)';
+    el('lineWrap').style.transform='translateY(0)';
+  }
+  lastIdx=-2;updateLyrics(true);
+}
+function activeIndex(){
+  if(!lines.length)return -1;
+  if(synced){
+    var t=audio.currentTime+lyricsOffset,lo=0,hi=lines.length-1,idx=-1;
+    while(lo<=hi){var mid=(lo+hi)>>1,lt=lines[mid].time;
+      if(lt===null||lt===undefined||lt<=t){if(lt!==null&&lt!==undefined)idx=mid;lo=mid+1;}else hi=mid-1;}
+    return idx<0?0:idx;
+  }
+  var dur=audio.duration||0;
+  if(!dur||!isFinite(dur))return 0;
+  return Math.max(0,Math.min(lines.length-1,
+    Math.floor((audio.currentTime+lyricsOffset)/dur*lines.length)));
+}
+function updateLyrics(force){
+  if(!lines.length)return;
+  var base=activeIndex();
+  var idx=Math.max(0,Math.min(lines.length-1,base+manualOffset));
+  manualOffset=idx-base;
+  if(idx===lastIdx&&!force)return;
+  var prev=lastIdx;lastIdx=idx;
+  var touched=[prev-1,prev,prev+1,idx-1,idx,idx+1];
+  for(var i=0;i<touched.length;i++){
+    var n=lineNodes[touched[i]];if(!n)continue;
+    n.className='line'+(touched[i]===idx?' active':(Math.abs(touched[i]-idx)===1?' near':''));
+  }
+  var node=lineNodes[idx];
+  if(node){
+    var box=el('lyrics');
+    var y=node.offsetTop+node.offsetHeight/2-(box.clientHeight?box.clientHeight*0.42:250);
+    el('lineWrap').style.webkitTransform='translateY('+(-y)+'px)';
+    el('lineWrap').style.transform='translateY('+(-y)+'px)';
+  }
+}
+function tryPlay(){
+  wantPlay=true;
+  var p;
+  try{p=audio.play();}catch(e){autoplayBlocked=true;renderStatus();return;}
+  if(p&&p.catch)p.catch(function(){
+    /* Autoplay blocked or interrupted: say so instead of sitting silent.
+       Retried on the next poll and on OK. */
+    if(wantPlay&&audio.paused){autoplayBlocked=true;renderStatus();}
+  });
+}
+function loadSong(song,autoplay,startPos){
+  if(!song||!song.audio_url){
+    setLocalStatus('The server sent a song with no audio address.\nOn the controller, press Play again; if it repeats, restart the server.','err',10000);
+    return;
+  }
+  currentId=song.id;currentInstance=(typeof song.instance==='number')?song.instance:null;
+  currentKey=song.id+'|'+(song.instance||'')+'|'+song.audio_url;endedKey=null;manualOffset=0;pendingSeek=(typeof startPos==='number'&&startPos>0.75)?startPos:null;audioRetryDone=false;
+  audioErrorFor='';
+  el('song').textContent=(song.title||'')+(song.artist?' — '+song.artist:'');
+  el('song').title=el('song').textContent;
+  lines=[];synced=false;renderLyrics(); /* never show the previous song's lyrics */
+  audio.src=withPin(absoluteUrl(song.audio_url));
+  if(autoplay===false){wantPlay=false;}else tryPlay();
+  var token=++lyricsToken;
+  if(!song.lyrics_url){lines=[];renderLyrics();return;}
+  var lyricsPath=song.lyrics_url.indexOf(SERVER)===0
+    ?song.lyrics_url.slice(SERVER.length):song.lyrics_url;
+  if(lyricsPath.indexOf('http://')===0||lyricsPath.indexOf('https://')===0){
+    lines=[];renderLyrics();
+    return;
+  }
+  var lyricsTries=0;
+  (function fetchLyrics(){
+    if(token!==lyricsToken)return;
+    apiFetch(lyricsPath,{},8000).then(function(d){
+      if(token!==lyricsToken)return;
+      /* Sanitize + cap: a corrupt/old server must not freeze the TV with
+         100k lines or crash renderLyrics on a null entry. */
+      lines=((d&&Array.isArray(d.lines))?d.lines:[]).filter(function(l){
+        return l&&typeof l==='object'&&typeof l.text==='string'&&l.text;
+      }).slice(0,600);
+      for(var li=0;li<lines.length;li++){
+        var lt=lines[li].time;
+        lines[li].time=(typeof lt==='number'&&isFinite(lt)&&lt>=0)?lt:null;
+      }
+      if(d&&d.synced)lines.sort(function(a,b){
+        return (a.time===null?1e9:a.time)-(b.time===null?1e9:b.time);});
+      synced=!!(d&&d.synced);
+      renderLyrics();
+    },function(err){
+      if(token!==lyricsToken||err.kind==='pin')return;
+      /* Lyrics build in background now: 404 usually means "not ready yet".
+         Retry for ~3 minutes; playback is never blocked. */
+      if(err.status===404&&++lyricsTries<=18){setTimeout(fetchLyrics,10000);return;}
+      lines=[];renderLyrics();
+      setLocalStatus('No lyrics for this song — the music still plays.','info',6000);
+    });
+  })();
+}
+var deckCache={};
+function deckSet(id,prop,val){var k=id+prop;if(deckCache[k]===val)return;deckCache[k]=val;var n=el(id);if(n)n.style[prop]=val;}
+function deckState(s){
+  /* Faders/knobs show real state: master+left fader = volume,
+     right fader = lyrics offset (-10..+10s), crossfader = progress.
+     Rounded + cached: no DOM writes on the 1s poll unless changed. */
+  var vol=(typeof s.volume==='number')?Math.max(0,Math.min(1,s.volume)):audio.volume;
+  deckSet('knobMaster','transform','rotate('+Math.round(-135+vol*270)+'deg)');
+  deckSet('knobMaster','webkitTransform','rotate('+Math.round(-135+vol*270)+'deg)');
+  deckSet('faderVol','top',Math.max(3,Math.min(97,Math.round((1-vol)*100)))+'%');
+  var off=(typeof s.lyrics_offset==='number')?Math.max(-10,Math.min(10,s.lyrics_offset)):0;
+  deckSet('faderOff','top',Math.max(3,Math.min(97,Math.round((0.5-off/20)*100)))+'%');
+  var dur=(s.song&&s.song.duration)||audio.duration||0;
+  var prog=(dur>0&&typeof s.position==='number')?Math.max(0,Math.min(1,s.position/dur)):0;
+  deckSet('xCap','left',Math.max(2,Math.min(98,Math.round(prog*100)))+'%');
+  var lit=s.playing?Math.round(vol*8):0;
+  if(deckCache.vu!==lit){deckCache.vu=lit;var segs=document.getElementsByClassName('seg');
+    for(var i=0;i<segs.length;i++)segs[i].style.opacity=((i%8)<lit)?'1':'.16';}
+  var q=(s.queue&&s.queue.length)||0;
+  var padKey=q+'|'+Math.round(prog*8);
+  if(deckCache.q!==padKey){deckCache.q=padKey;var pads=document.getElementsByClassName('pad');
+    for(var j=0;j<pads.length;j++){var on=(j<8)?(j<Math.min(q,8)):(j-8<Math.round(prog*8));
+      pads[j].className='pad'+((j%8)%3===2?' alt':'')+(on?' lit':'');}}
+}
+function applyState(s){
+  if(!s||typeof s!=='object')return;
+  document.body.className=(s.playing?'':(s.status==='idle'?'paused idle':(s.status==='processing'?'paused processing':'paused')))+(document.hidden?' hidden':'');
+  deckState(s);
+  serverStatus=s.status||'';
+  serverMessage=s.message||'';
+  var nu=(s.queue&&s.queue.length)?('Up next: '+(s.queue[0].title||s.queue[0].url||'Song')):'';
+  if(nu!==lastNextUp){lastNextUp=nu;var nEl=el('nextUp');nEl.textContent=nu;nEl.style.display=nu?'block':'none';}
+  if(!s.song&&s.status==='idle'&&currentKey){
+    wantPlay=false;autoplayBlocked=false;audio.pause();
+    currentKey=null;currentId=null;currentInstance=null;lines=[];renderLyrics();el('song').textContent='';
+  }
+  var key=s.song?(s.song.id+'|'+(s.song.instance||'')+'|'+s.song.audio_url):null;
+  /* A song that ended here must not be reloaded just because the server
+     still reports it playing (that looped it forever). endedKey is kept
+     until the server state actually changes: a different song/instance
+     (replaying the same song gets a new instance), no song, or a status
+     other than playing/paused. Explicit resume/seek/load commands below
+     also clear it. */
+  if(endedKey&&(!s.song||key!==endedKey||
+     (s.status!=='playing'&&s.status!=='paused')))endedKey=null;
+  if(s.song&&key!==currentKey&&key!==endedKey&&(s.status==='playing'||s.status==='paused'))loadSong(s.song,s.playing,s.position);
+  if(s.song&&!s.playing&&!audio.paused&&s.status==='paused'){wantPlay=false;audio.pause();}
+  /* Replay the command RING, not just the single latest slot: a seek
+     followed within the same second by a volume change used to lose the
+     seek (state reconciliation only corrects >4s while playing, so a
+     small seek drifted forever). Old servers send only s.command. */
+  var cmds=(Array.isArray(s.commands)&&s.commands.length)?s.commands
+    :(s.command?[s.command]:[]);
+  var maxSeq=lastSeq;
+  for(var ci=0;ci<cmds.length;ci++){
+    if(cmds[ci]&&typeof cmds[ci].seq==='number'&&cmds[ci].seq>maxSeq)maxSeq=cmds[ci].seq;
+  }
+  if(cmds.length&&maxSeq<lastSeq&&sawDisconnect){
+    lastSeq=-1; /* server restarted while we were away: seq restarted too */
+  }
+  sawDisconnect=false;
+  if(!seqInitialized){
+    /* First state after the TV page loads: the ring holds commands from
+       before we existed, and state already reflects them (song, playing,
+       position, volume all reconcile below). Replaying them could blip
+       the previous song. Just take the seq baseline. */
+    seqInitialized=true;
+    if(maxSeq>lastSeq)lastSeq=maxSeq;
+    cmds=[];
+  }
+  for(var cj=0;cj<cmds.length;cj++){
+    var c=cmds[cj];
+    if(!c||typeof c.seq!=='number'||c.seq<=lastSeq)continue;
+    lastSeq=c.seq;
+    if(c.type==='pause'){wantPlay=false;autoplayBlocked=false;audio.pause();}
+    else if(c.type==='resume'){
+      if(endedKey){currentKey=endedKey;endedKey=null;}
+      tryPlay();}
+    else if(c.type==='seek'){manualOffset=0;
+      if(endedKey){currentKey=endedKey;endedKey=null;}
+      if(audio.readyState>0)audio.currentTime=c.value||0;else pendingSeek=c.value||0;}
+    else if(c.type==='volume'&&typeof c.value==='number')audio.volume=Math.max(0,Math.min(1,c.value));
+    else if(c.type==='stop'){wantPlay=false;autoplayBlocked=false;audio.pause();
+      audio.removeAttribute('src');audio.load();
+      currentKey=null;endedKey=null;currentId=null;currentInstance=null;lines=[];renderLyrics();el('song').textContent='';}
+    else if(c.type==='load'&&c.value){
+      /* applyState above already loaded this song from state; loading it
+         again here restarted the audio src (and lyrics fetch) every song. */
+      var loadKey=c.value.id+'|'+(c.value.instance||'')+'|'+c.value.audio_url;
+      if(loadKey!==currentKey&&loadKey!==endedKey)loadSong(c.value,true);
+    }
+  }
+  if(typeof s.volume==='number'&&Math.abs(audio.volume-s.volume)>0.01){
+    audio.volume=Math.max(0,Math.min(1,s.volume));
+  }
+  if(typeof s.lyrics_offset==='number'&&s.lyrics_offset!==lyricsOffset){
+    lyricsOffset=Math.max(-10,Math.min(10,s.lyrics_offset));
+    updateLyrics(true);
+  }
+  renderStatus();
+  /* Reconcile from state, not only commands: a pause/resume/seek command can
+     be missed while asleep or across a server restart. */
+  if(s.song&&currentKey&&s.status==='paused'&&typeof s.position==='number'&&
+     audio.readyState>0&&isFinite(audio.currentTime)&&
+     Math.abs(audio.currentTime-s.position)>1.5&&pendingSeek===null){
+    audio.currentTime=s.position;
+  }
+  if(s.playing&&s.song&&currentKey&&audio.paused&&!audio.ended)tryPlay();
+  if(s.playing&&s.song&&audio.readyState>2&&typeof s.position==='number'&&
+     isFinite(audio.currentTime)&&Math.abs(audio.currentTime-s.position)>4){
+    audio.currentTime=s.position;
+  }
+}
+function poll(){
+  if(!SERVER||pollBusy||pinBlocked)return;
+  pollBusy=true;
+  var snap=SERVER+'|'+PIN;
+  apiFetch('/state',{},4000).then(function(d){
+    pollBusy=false;
+    if(snap!==SERVER+'|'+PIN)return; /* settings changed mid-flight */
+    pollFails=0;pinValidated=true;
+    applyState(d);
+    if(healthOk!==true)checkHealth();
+  },function(err){
+    pollBusy=false;
+    if(snap!==SERVER+'|'+PIN)return;
+    if(err.kind==='pin')return; /* PIN prompt already shown; stop until PIN changes */
+    sawDisconnect=true;
+    pollFails++;
+    if(pollFails>=3){
+      pollFails=0;
+      setLocalStatus('Lost contact with the server — the song may stop.\n'+err.fix,'err',9000);
+      checkHealth();
+    }
+  });
+}
+function report(){
+  if(!SERVER||reportBusy||pinBlocked)return;
+  reportBusy=true;
+  apiFetch('/tv-report',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({id:currentId||'',instance:currentInstance,position:audio.currentTime||0,
+      duration:(audio.duration&&isFinite(audio.duration))?audio.duration:0})},4000)
+  .then(function(){reportBusy=false;pinValidated=true;},
+        function(){reportBusy=false;});
+}
+function reportEnded(id,attempt,instance){
+  if(!SERVER||pinBlocked)return;
+  var snap=SERVER+'|'+PIN;
+  apiFetch('/ended',{method:'POST',headers:{'Content-Type':'application/json'},
+    /* instance: a stale /ended for the previous play of the SAME song
+       must not kill the replay (server checks it; we never sent it). */
+    body:JSON.stringify({id:id,instance:(typeof instance==='number')?instance:null})},6000)
+  .then(function(d){
+          if(snap!==SERVER+'|'+PIN)return;
+          if(d&&typeof d==='object')applyState(d);},
+        function(err){
+          if(snap!==SERVER+'|'+PIN)return;
+          /* If this never lands the queue will not advance, so retry a few
+             times instead of silently sitting on a finished song. */
+          if(err.kind!=='pin'&&attempt<3){
+            setTimeout(function(){reportEnded(id,attempt+1,instance);},2000);
+          }else if(err.kind!=='pin'){
+            setLocalStatus('The song ended but the server could not be told, so the next song may not start.\n'+err.fix,'err',12000);
+          }
+        });
+}
+audio.addEventListener('loadedmetadata',function(){
+  if(pendingSeek!==null){audio.currentTime=pendingSeek;pendingSeek=null;}
+});
+audio.addEventListener('playing',function(){
+  autoplayBlocked=false;
+  renderStatus();
+});
+audio.addEventListener('waiting',function(){
+  if(wantPlay)setLocalStatus('Buffering… if this lasts, check the Chromebook is awake and the Wi-Fi is strong.','info',6000);
+});
+var audioRetryDone=false;
+audio.addEventListener('error',function(){
+  if(!currentKey||audioErrorFor===currentKey)return;
+  if(!audioRetryDone&&wantPlay&&!pinBlocked){
+    audioRetryDone=true;
+    setTimeout(function(){try{audio.load();tryPlay();}catch(e){}},2500);
+    setLocalStatus('Audio hiccup — retrying once…','info',4000);
+    return;
+  }
+  audioErrorFor=currentKey;
+  if(pinRequired||pinBlocked){
+    setLocalStatus('The audio could not load — the PIN may be wrong or changed.\nPress OK and check the server address and PIN.','err',15000);
+  }else{
+    setLocalStatus('The audio could not load.\nThe connection may have dropped, or the server file is missing. Press OK to check the server address; on the controller, press Play to try again.','err',15000);
+  }
+  checkHealth();poll();
+});
+audio.addEventListener('ended',function(){
+  wantPlay=false;endedKey=currentKey;currentKey=null;
+  reportEnded(currentId,1,currentInstance);
+});
+setInterval(poll,1000);setInterval(function(){if(currentId)report();},2000);setInterval(checkHealth,15000);
+var lastFrac=-1;
+setInterval(function(){
+  if(document.hidden)return;
+  updateLyrics(false);
+  var d=audio.duration;
+  var frac=(d&&isFinite(d)&&d>0)?Math.min(1,Math.max(0,audio.currentTime/d)):0;
+  if(Math.abs(frac-lastFrac)>0.0005){lastFrac=frac;
+    el('progress').style.webkitTransform='scaleX('+frac+')';
+    el('progress').style.transform='scaleX('+frac+')';}
+},250);
+checkHealth();poll();renderLyrics();
+function wakeUp(){
+  /* Sleep / Funnel drop / tab back in front: don't wait for the next tick. */
+  postReady();
+  checkHealth();poll();
+  if(audio.ended&&currentId)reportEnded(currentId,1,currentInstance);
+}
+document.addEventListener('visibilitychange',function(){document.body.classList.toggle('hidden',document.hidden);if(!document.hidden)wakeUp();});
+window.addEventListener('online',wakeUp);
+window.addEventListener('focus',wakeUp);
+window.addEventListener('pageshow',wakeUp);
+window.addEventListener('resize',function(){updateLyrics(true);});
+function postReady(){
+  /* Parent is the packaged TV app (no https origin to target), and the
+     message carries no data, so '*' is safe here. */
+  try{if(window.parent&&window.parent!==window)window.parent.postMessage({type:'la-discoteca:ready'},'*');}catch(e){}
+}
+postReady();
+setTimeout(postReady,500);setTimeout(postReady,1500);setTimeout(postReady,3000);
+window.addEventListener('message',function(e){
+  if(!e.data||typeof e.data!=='object')return;
+  if(e.source!==window.parent)return; /* only the frame that embeds us */
+  if(e.data.type==='la-discoteca:ping')postReady();
+});
+document.addEventListener('keydown',function(e){
+  var k=e.keyCode;
+  if(settingsOpen){
+    if(k===13){saveSettings();e.preventDefault();}
+    else if(k===38){try{el('serverInput').focus();el('serverInput').select();}catch(err){}e.preventDefault();}
+    else if(k===40){try{el('pinInput').focus();el('pinInput').select();}catch(err){}e.preventDefault();}
+    else if(k===461||k===27){closeSettings();e.preventDefault();}
+    return;
+  }
+  if(k===38||k===40){
+    manualOffset=(k===38)?Math.max(-lines.length,manualOffset-1):Math.min(lines.length,manualOffset+1);
+    updateLyrics(false);
+    if(window._manualTimer)clearTimeout(window._manualTimer);
+    window._manualTimer=setTimeout(function(){manualOffset=0;updateLyrics(true);},6000);
+    e.preventDefault();}
+  else if(k===37||k===39){
+    /* ◀ lyrics later, ▶ lyrics earlier; saved on the server for next time. */
+    lyricsOffset=Math.max(-10,Math.min(10,Math.round((lyricsOffset+(k===39?0.5:-0.5))*10)/10));
+    updateLyrics(true);
+    setLocalStatus('Lyrics timing '+(lyricsOffset>0?'+':'')+lyricsOffset.toFixed(1)+'s','info',2500);
+    if(SERVER&&!pinBlocked){
+      /* Absolute value + re-send if it changed during flight: rapid ◀▶
+         presses must not be reverted by the next state poll. */
+      var sendOffset=function(){
+        if(offsetBusy)return;
+        offsetBusy=true;
+        var sent=lyricsOffset;
+        apiFetch('/lyrics-offset',{method:'POST',headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({offset:sent})},6000)
+        .then(function(){offsetBusy=false;if(lyricsOffset!==sent)sendOffset();},
+              function(){offsetBusy=false;});
+      };
+      sendOffset();
+    }
+    e.preventDefault();
+  }
+  else if(k===415||k===19||k===413||k===417||k===412){
+    var mp=(k===415)?'/resume':(k===19||k===413)?'/pause':null;
+    if(mp&&SERVER&&!pinBlocked)apiFetch(mp,{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'},6000).then(poll,poll);
+    else if((k===417||k===412)&&SERVER&&!pinBlocked){
+      apiFetch('/seek',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({position:Math.max(0,audio.currentTime+(k===417?10:-10))})},6000).then(poll,poll);
+    }
+    e.preventDefault();}
+  else if(k===13){
+    if(audio.paused&&wantPlay){tryPlay();return;}
+    openSettings(pinRequired&&!PIN);}
+  else if(k===461){
+    if(window.parent&&window.parent!==window){
+      try{window.parent.postMessage({type:'la-discoteca:exit'},'*');}catch(e){}
+    }else if(window.webOS&&webOS.platformBack)webOS.platformBack();
+    else window.close();
+  }
+});
+</script></body></html>

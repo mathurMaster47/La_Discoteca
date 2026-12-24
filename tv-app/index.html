@@ -1,5 +1,9 @@
 <!DOCTYPE html>
-<html><head><meta charset="utf-8"><title>La Discoteca</title>
+<html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#050510">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ccircle cx='32' cy='32' r='30' fill='%23050510'/%3E%3Ccircle cx='32' cy='32' r='18' fill='%23ff2e88'/%3E%3Ccircle cx='32' cy='32' r='5' fill='%23050510'/%3E%3C/svg%3E">
+<title>La Discoteca</title>
 <style>
 html,body{margin:0;height:100%;background:#050510;color:#fff;overflow:hidden;
  font-family:-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
@@ -10,9 +14,10 @@ html,body{margin:0;height:100%;background:#050510;color:#fff;overflow:hidden;
 #frame{position:fixed;left:0;top:0;width:100%;height:100%;border:0;background:transparent}
 #overlay{position:fixed;left:0;top:0;right:0;bottom:0;z-index:2;text-align:center}
 #overlay.hidden{display:none}
-#title{margin-top:300px;font-size:56px;font-weight:800;letter-spacing:8px;
- background:linear-gradient(92deg,#ff2e88,#b44dff 48%,#00d1ff);
- -webkit-background-clip:text;background-clip:text;color:transparent}
+#title{margin-top:300px;font-size:56px;font-weight:800;letter-spacing:8px;color:#ff2e88}
+@supports ((-webkit-background-clip:text) or (background-clip:text)){
+ #title{background:linear-gradient(92deg,#ff2e88,#b44dff 48%,#00d1ff);
+  -webkit-background-clip:text;background-clip:text;color:transparent}}
 #msg{margin-top:34px;font-size:27px;color:rgba(255,255,255,.88);line-height:1.55;padding:0 220px}
 #msg code{color:#00d1ff}
 .spin{width:54px;height:54px;margin:44px auto 0;border-radius:50%;
@@ -22,7 +27,7 @@ html,body{margin:0;height:100%;background:#050510;color:#fff;overflow:hidden;
 @keyframes sp{to{transform:rotate(360deg)}}
 </style></head><body>
 <div id="bg"></div>
-<iframe id="frame" src="https://mathurmaster47.github.io/La_Discoteca/" allow="autoplay" allowfullscreen></iframe>
+<iframe id="frame" allow="autoplay" allowfullscreen></iframe>
 <div id="overlay">
 <div id="title">LA DISCOTECA</div>
 <div class="spin" id="spin"></div>
@@ -30,11 +35,12 @@ html,body{margin:0;height:100%;background:#050510;color:#fff;overflow:hidden;
 </div>
 <script>
 var PAGES_URL = 'https://mathurmaster47.github.io/La_Discoteca/';
+var PAGES_ORIGIN = 'https://mathurmaster47.github.io';
 var frame = document.getElementById('frame');
 var overlay = document.getElementById('overlay');
 var msg = document.getElementById('msg');
 var spin = document.getElementById('spin');
-var ready = false, timer = null;
+var ready = false, timer = null, pingTimer = null;
 function showLoading(){
   overlay.className = '';
   spin.style.display = 'block';
@@ -52,20 +58,39 @@ function armTimer(){
   if(timer) clearTimeout(timer);
   timer = setTimeout(showError, 15000);
 }
+function pingChild(){
+  if(ready) return;
+  try{
+    if(frame.contentWindow)
+      frame.contentWindow.postMessage({type:'la-discoteca:ping'}, PAGES_ORIGIN);
+  }catch(e){}
+}
+function startPinging(){
+  if(pingTimer) clearInterval(pingTimer);
+  pingChild();
+  pingTimer = setInterval(pingChild, 500);
+}
+function stopPinging(){
+  if(pingTimer){ clearInterval(pingTimer); pingTimer = null; }
+}
 function retry(){
   ready = false;
   showLoading();
   frame.src = PAGES_URL + '?t=' + (new Date()).getTime();
   armTimer();
+  startPinging();
 }
 function exitApp(){
   if(window.webOS && webOS.platformBack) webOS.platformBack();
   else window.close();
 }
 window.addEventListener('message', function(e){
+  if(e.origin !== PAGES_ORIGIN) return;
+  if(frame.contentWindow && e.source !== frame.contentWindow) return;
   if(!e.data || typeof e.data !== 'object') return;
   if(e.data.type === 'la-discoteca:ready'){
     ready = true;
+    stopPinging();
     if(timer) clearTimeout(timer);
     overlay.className = 'hidden';
     try{ frame.focus(); }catch(err){}
@@ -78,5 +103,10 @@ document.addEventListener('keydown', function(e){
   if(k === 461) exitApp();
   else if(k === 13 && !ready) retry();
 });
+frame.addEventListener('load', pingChild);
+/* Listener is registered above before the frame gets its src, so the
+   child's first ready message cannot be missed; pinging covers the rest. */
+frame.src = PAGES_URL;
 armTimer();
+startPinging();
 </script></body></html>

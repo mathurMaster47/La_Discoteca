@@ -1,7 +1,113 @@
-# 🪩 La Discoteca v1.1.0
+# 🪩 La Discoteca v1.3.7
 
 Karaoke: **TV = display + speaker**, **tablet/phone/laptop = controller**,
 **Chromebook (or Raspberry Pi 5 4GB) = server** that does the processing.
+
+## ▶ Start / restart (foolproof) — Chromebook + Tailscale Funnel
+
+**This is the current way to run it** (server on port **8080**, reached over
+HTTPS via Funnel — the older 8765/LAN instructions further down are the
+fallback history, not the main route).
+
+One command, on the Chromebook, in the Linux terminal:
+
+```bash
+cd ~/tv/La_Discoteca/La_Discoteca
+./start.sh            # start whatever is missing, verify everything
+./start.sh restart    # force-restart server + PO-token provider, then verify
+./start.sh check      # report only, start nothing
+```
+
+`start.sh` is **idempotent — safe to re-run any time**. It checks each piece,
+starts only what's missing (in tmux sessions `discoteca` and `pot`, so they
+survive closing the terminal/SSH), waits for real health answers, and prints
+the final URLs. Exit codes: `0` all up · `2` server+Funnel up but PO-token
+provider missing/down (downloads may 403) · `1` server or Funnel down. Every
+failure prints the exact fix; it never kills unknown processes and never
+signs in to anything for you.
+
+What it brings up, in order:
+
+1. **PO-token provider** (Brainicism/bgutil-ytdlp-pot-provider, approved
+   2026-12-23): `node build/main.js` in `/tmp/pot/server`, Node from
+   `~/.local/node24/bin`, verified at `http://127.0.0.1:4416/ping`.
+2. **Server**: `PORT=8080 .venv/bin/python server/server.py`, verified at
+   `http://127.0.0.1:8080/health` (`/health` itself is public, returns `200`
+   with `pin_required: true/false` — a `401` there means some *other* app
+   owns the port. `start.sh` cross-checks `pin_required` against config, so
+   a PIN edited in but not yet applied by a restart is flagged, not trusted).
+3. **Tailscale + Funnel**: if `tailscaled` isn't running (normal after a
+   Linux reboot — Crostini has no TUN) it starts
+   `sudo /usr/local/bin/tailscaled --tun=userspace-networking` in tmux
+   session `tailscaled` (sudo may ask your Linux password), then ensures
+   Funnel proxies `https://penguin.tailc2ebea.ts.net` → `127.0.0.1:8080`
+   and verifies `$FUNNEL_URL/health`. If Funnel is already serving, Tailscale
+   is left completely alone.
+
+Then open:
+
+- TV: `https://mathurmaster47.github.io/La_Discoteca/?server=https://penguin.tailc2ebea.ts.net`
+- Controller: `https://mathurmaster47.github.io/La_Discoteca/controller.html?server=https://penguin.tailc2ebea.ts.net`
+- Logs: `tmux attach -t discoteca` / `tmux attach -t pot` (Ctrl-b, d = detach),
+  or `~/.local/state/la-discoteca/{server,pot}.log`
+- Stop: `tmux kill-session -t discoteca; tmux kill-session -t pot`
+
+### PIN / config
+
+Config lives in `~/.config/la-discoteca.env` (`start.sh` creates a template
+if absent, never overwrites it, `chmod 600`). **Funnel is public** — anyone
+with the link can reach the server — so set a PIN there:
+
+```bash
+# ~/.config/la-discoteca.env  (sourced as shell: no spaces around =, quote a
+# PIN with spaces/specials e.g. LA_DISCOTECA_PIN='my pin!'; never commit it)
+LA_DISCOTECA_PIN=<pick-a-real-one>
+PORT=8080
+#POT_DIR=$HOME/pot/server   # provider under ~/ so reboots cannot wipe it
+```
+
+Then `./start.sh restart`. The script reminds you a PIN is set but never
+prints it. Optional knobs: `LA_DISCOTECA_DIR` (repo clone location),
+`LA_DISCOTECA_FUNNEL_URL` (different hostname, e.g. a Pi), `POT_DIR`/`POT_PORT`.
+A PIN edit only takes effect on `./start.sh restart` — until then the running
+server keeps its old PIN (or none), and `start.sh check` will say so.
+
+### What can go wrong (and the fix)
+
+| Symptom | Cause / fix |
+|---|---|
+| Nothing reachable, SSH down | Laptop closed / Linux shut down kills server, provider **and** tailscaled. Nothing can start them remotely. Open the Chromebook, start Linux, `cd ~/tv/La_Discoteca/La_Discoteca && ./start.sh`. Keep it plugged in / awake while playing. |
+| After a reboot everything is down | Expected: tailscaled (userspace, started by hand) and tmux sessions don't survive Linux shutdown. `./start.sh` restarts them; sudo password prompt is normal. |
+| `provider build missing: /tmp/pot/server/build/main.js` | `/tmp` was wiped. Rebuild once: `export PATH="$HOME/.local/node24/bin:$PATH"` → `rm -rf /tmp/pot` → `git clone https://github.com/Brainicism/bgutil-ytdlp-pot-provider.git /tmp/pot` → `cd /tmp/pot/server && npm ci && npx tsc` → re-run `./start.sh`. Server still runs meanwhile; YouTube downloads may fail 403. (Longer-term fix: build it under `~/` instead of `/tmp`, set `POT_DIR` in the env file.) |
+| `Node not found` | Expected `~/.local/node24/bin/node` (Node 22+). Restore that install or put Node on PATH, re-run. |
+| `Port 8080 is in use but /health is not La Discoteca` | Stale server or another app. Script prints the listener; stop that PID / `tmux kill-session -t discoteca` yourself, re-run. It won't kill unknown processes for you. |
+| `Python venv missing` | `cd ~/tv/La_Discoteca/La_Discoteca && python3 -m venv .venv && .venv/bin/pip install -r server/requirements.txt` — CPU-only torch on the Chromebook, check disk first. Also `.venv/bin/pip install -U bgutil-ytdlp-pot-provider` for the yt-dlp plugin. |
+| Tailscale logged out / Funnel needs enabling | Script prints the command/URL; **you** sign in / approve Funnel in the browser, then re-run `./start.sh`. |
+| Funnel configured but HTTPS times out | Laptop asleep/offline, Funnel disabled in the Tailscale admin console, or DNS/cert lag (script already waits 45s). Check `tailscale funnel status` and `curl -v https://penguin.tailc2ebea.ts.net/health`. Local `http://127.0.0.1:8080/` still works on the Chromebook. |
+| Health shows a dep `false` | e.g. `demucs`/`ffmpeg` missing — script names it and the install command; then `./start.sh restart`. |
+| Downloads 403 / 429 | PO-token provider down (see above) or YouTube throttling. Check `curl http://127.0.0.1:4416/ping`; wait/retry for 429. |
+| Disk full | Cache + downloads grow; script warns under 2 GB free. Free space, re-run. |
+
+### Raspberry Pi 5 notes (brief, undecided)
+
+Same `start.sh` works on a Pi with these differences: install Tailscale
+normally (systemd service — no `--tun=userspace-networking` dance, survives
+reboots; `sudo systemctl enable --now tailscaled`. If that service is stopped,
+`start.sh` tells you to start it rather than launching a manual userspace
+daemon over it, which would use different state and look logged out), set
+`LA_DISCOTECA_FUNNEL_URL=https://<pi-name>.<tailnet>.ts.net` in the env file
+(script also learns it from `tailscale funnel status`), build the PO-token
+provider under `~/` not `/tmp` (`POT_DIR=$HOME/pot/server` in the env file),
+use system Node 22+ (no `~/.local/node24` needed), and
+`sudo apt install -y python3-venv tmux ffmpeg` before creating the venv.
+Do not run `start.sh` as root/from a systemd unit as-is: it expects an
+interactive user (sudo prompt, tmux owned by that user); a boot unit should
+run it as the normal user, after tailscaled is up. Expect
+Demucs to be slow on 4 GB RAM (one song at a time, cache helps), watch
+heat/SD-card wear from the cache, and keep the PIN on — Funnel is public
+wherever it runs. Auto-start on boot: `pi/install-pi.sh` installs deps, venv, env template and
+`pi/la-discoteca.service` (systemd, runs `start.sh` as your user after
+tailscaled). Pi move still undecided — files ready, nothing installed on a Pi yet.
 
 ## Architecture — what runs where
 
@@ -9,13 +115,14 @@ Karaoke: **TV = display + speaker**, **tablet/phone/laptop = controller**,
 GitHub Pages (static UI only, no processing)
   https://mathurmaster47.github.io/La_Discoteca/              <- TV screen (docs/index.html)
   https://mathurmaster47.github.io/La_Discoteca/controller.html <- controller (docs/controller.html)
-        |  fetch http://<server-ip>:8765/state, /health, /play, ...
+        |  fetch https://penguin.tailc2ebea.ts.net/state (Funnel) or http://<server-ip>:8765/state (legacy LAN), /health, /play, ...
         v
-Chromebook / Pi server (server/server.py, port 8765) — all the real work
+Chromebook / Pi server (server/server.py, port 8080 via Funnel; 8765 legacy LAN) — all the real work
         |- yt-dlp    -> audio
         |- Demucs    -> instrumental, cached by video id
         |- LRCLIB / transcript / Whisper -> lyrics
         |- GET /     -> fallback controller (same file as docs/controller.html)
+        |- GET /tv   -> TV DJ deck (same file as docs/index.html, server/tv.html)
         ^
         |  iframe to the Pages TV screen above; Back (461) exits
 TV app .ipk (tv-app/, com.mmaster54.ladiscoteca) — just a wrapper, no UI of its own
@@ -81,7 +188,10 @@ Honest expectations, untested on the real devices until tried:
    screen with the setup panel (no server set yet), and
    `.../controller.html` for the controller.
 
-## Connection refused? Check in this order
+## Connection refused? Check in this order (legacy LAN/8765 route)
+
+> Below is the older direct-LAN setup on port 8765. The current route is
+> Funnel on 8080 (top of this README); use these only for deliberate LAN use.
 
 Change one thing at a time; each step tells you which link is broken.
 
@@ -109,10 +219,12 @@ Change one thing at a time; each step tells you which link is broken.
 ## Server setup (Chromebook or Pi)
 
 ```bash
-cd la-discoteca/server
-python3 -m venv .venv && . .venv/bin/activate
-pip install -r requirements.txt   # CPU-only torch on a Chromebook, see below
-python3 server.py                 # http://<server-ip>:8765  (health: /health)
+cd ~/tv/La_Discoteca/La_Discoteca   # repo root: .venv lives HERE, not in server/
+python3 -m venv .venv
+.venv/bin/pip install -r server/requirements.txt  # CPU-only torch on Chromebook
+.venv/bin/pip install -U bgutil-ytdlp-pot-provider # yt-dlp PO-token plugin
+./start.sh                          # preferred: starts + verifies everything
+# manual legacy alternative: PORT=8765 .venv/bin/python server/server.py
 ```
 
 - Chromebook/Crostini: install the **CPU** build of torch or pip will pull
@@ -123,7 +235,8 @@ python3 server.py                 # http://<server-ip>:8765  (health: /health)
 - Without yt-dlp/Demucs the server still serves UI/state/health and reports
   exactly what is missing; use **＋ File** upload (non-karaoke) to test
   playback end-to-end.
-- Environment knobs: `PORT` (default 8765), `DEMUCS_MODEL`, `WHISPER_MODEL`
+- Environment knobs: `PORT` (server default 8765; `start.sh`/env set 8080
+  for Funnel — they must match), `DEMUCS_MODEL`, `WHISPER_MODEL`
   (tiny/base), `LA_DISCOTECA_DATA` (cache folder).
 
 ## TV app install (LG webOS 5, v1.1.0 iframe wrapper)
@@ -152,10 +265,24 @@ Remove: `ares-install --device mathur2 --remove com.mmaster54.ladiscoteca`
 - Fallback (recommended if blocked): `http://<server-ip>:8765/` — served by
   the server itself, address filled in automatically.
 - `docs/controller.html` and `server/controller.html` are identical copies;
-  edit one, copy it over the other.
+  edit one, copy it over the other. Same for `docs/index.html` / `server/tv.html`.
+- Server-served UIs auto-detect their own origin as the server (LAN or
+  Funnel), so no setup card: controller at `/`, TV deck at `/tv`
+  (e.g. `https://penguin.tailc2ebea.ts.net/tv`). Setup collapses once
+  connected; tap **Server** to reopen it.
 
-Paste a link, choose karaoke on/off, **Play** or **＋ Queue**. Controls:
-play/pause/resume/seek/volume/next, local audio upload for testing.
+Type a song/artist and tap **Search** (or just press Play), paste a song
+link, or paste a **playlist link** — Play starts its first song and queues
+the rest, ＋ Queue adds them all (max queue 20; duplicates, private, live,
+deleted and over-long entries are skipped and counted). Choose karaoke
+on/off. Controls: play/pause/resume/seek/volume/next, local audio upload,
+**★ Favourites** and **Recent** (tap ▶/＋/☆ on any row; recent is recorded
+when a song actually starts, clearable with a two-tap confirm), and
+**lyrics timing** −0.5s/+0.5s/Reset (+ = lyrics earlier, for when they lag
+the singing; TV remote ◀ ▶ does the same). Volume, lyrics offset,
+favourites and history persist on the server (`server/data/settings.json`,
+`library.json` — corrupt files fall back to defaults, never block boot);
+volume and the karaoke toggle also persist on the controller device.
 
 ## Features
 
@@ -173,9 +300,14 @@ play/pause/resume/seek/volume/next, local audio upload for testing.
 
 ## API
 
-`GET /health`, `GET /state`, `GET /` + `GET /controller.html` (fallback
-controller), `GET /audio/<id>?mode=karaoke|original`, `GET /lyrics/<id>`,
-`POST /play /pause /resume /seek /volume /queue /next /ended /upload /tv-report`.
+`GET /health`, `GET /state`, `GET /search?q=&limit=` (yt-dlp metadata only,
+5-min cache), `GET /library`, `GET /` + `GET /controller.html` (fallback
+controller), `GET /tv` + `GET /tv.html` (TV deck), `GET /audio/<id>?mode=karaoke|original`, `GET /lyrics/<id>`,
+`POST /play /pause /resume /seek /volume /queue /next /ended /upload
+/tv-report /playlist /favourite /history-clear /lyrics-offset`.
+Search/playlist expansion is serialised, capped (12 results / 50 playlist
+entries fetched) and never holds the state lock, so TV/controller polls
+keep flowing while YouTube is slow.
 CORS: reflects `https://mathurmaster47.github.io` (and localhost), allows
 private-network preflights.
 
