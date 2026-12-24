@@ -52,12 +52,27 @@ def istft(spec, length):
     total = N_FFT + HOP * (frames - 1)
     out = np.zeros((2, total), dtype=np.float32)
     norm = np.zeros(total, dtype=np.float32)
-    for ch in range(2):
-        buf = np.fft.irfft(spec[ch].T, n=N_FFT, axis=1).astype(np.float32) * win
+    if N_FFT % HOP == 0:
+        # Overlap-add as N_FFT/HOP shifted block adds instead of one
+        # Python slice-add per frame (~7700 for 3min). Same maths;
+        # addition order differs, max diff ~1e-7 on synthetic audio.
+        k = N_FFT // HOP
+        ws = (win * win).reshape(k, HOP)
+        for j in range(k):
+            norm[j * HOP:j * HOP + frames * HOP].reshape(frames, HOP)[:] += ws[j]
+        for ch in range(2):
+            buf = np.fft.irfft(spec[ch].T, n=N_FFT, axis=1).astype(np.float32) * win
+            blocks = buf.reshape(frames, k, HOP)
+            for j in range(k):
+                out[ch, j * HOP:j * HOP + frames * HOP].reshape(frames, HOP)[:] \
+                    += blocks[:, j]
+    else:
+        for ch in range(2):
+            buf = np.fft.irfft(spec[ch].T, n=N_FFT, axis=1).astype(np.float32) * win
+            for i in range(frames):
+                out[ch, i * HOP:i * HOP + N_FFT] += buf[i]
         for i in range(frames):
-            out[ch, i * HOP:i * HOP + N_FFT] += buf[i]
-    for i in range(frames):
-        norm[i * HOP:i * HOP + N_FFT] += win * win
+            norm[i * HOP:i * HOP + N_FFT] += win * win
     out /= np.maximum(norm, 1e-8)
     pad = N_FFT // 2
     return out[:, pad:pad + length]
@@ -78,8 +93,36 @@ def main(inp, model, outp):
     # every intermediate; on a ~1GB-available machine that is the strip.
     opts.enable_cpu_mem_arena = False
     opts.enable_mem_pattern = False
-    sess = ort.InferenceSession(model, sess_options=opts,
-                                providers=["CPUExecutionProvider"])
+    providers = ["CPUExecutionProvider"]
+    if os.environ.get("DISCOTECA_STRIP_OPENVINO") == "1" \
+            and "OpenVINOExecutionProvider" in ort.get_available_providers():
+        # Opt-in A/B only (needs the onnxruntime-openvino package; not in
+        # requirements.txt). Inference is >97% of strip time, so a faster
+        # EP is the only big lever left, but OpenVINO compile time can
+        # eat the gain: cache_dir persists the compiled model between
+        # songs. Any failure falls back to the plain CPU session below,
+        # never to Demucs. Default off: current path is unchanged.
+        import tempfile
+        cache = os.environ.get("DISCOTECA_STRIP_OV_CACHE") or os.path.join(
+            tempfile.gettempdir(), "discoteca-ov-cache")
+        try:
+            os.makedirs(cache, exist_ok=True)
+        except OSError:
+            cache = ""
+        providers = [("OpenVINOExecutionProvider",
+                      {"device_type": "CPU", "precision": "FP32",
+                       **({"cache_dir": cache} if cache else {})}),
+                     "CPUExecutionProvider"]
+    try:
+        sess = ort.InferenceSession(model, sess_options=opts,
+                                    providers=providers)
+    except Exception as e:
+        if providers == ["CPUExecutionProvider"]:
+            raise
+        print("OpenVINO session failed (%s); using CPU EP" % e, flush=True)
+        sess = ort.InferenceSession(model, sess_options=opts,
+                                    providers=["CPUExecutionProvider"])
+    print("providers", sess.get_providers(), flush=True)
     input_name = sess.get_inputs()[0].name
     T = spec.shape[2]; result = np.zeros_like(spec)
     weight = np.zeros(T, dtype=np.float32)
@@ -91,18 +134,26 @@ def main(inp, model, outp):
         span = T - DIM_T; chunks = (span + max_gap - 1) // max_gap + 1
         starts = [i * span // (chunks - 1) for i in range(chunks)]
     w = np.hanning(DIM_T).astype(np.float32) + 0.1
+    # Preallocated in/out buffers: np.stack(...).astype() copied the
+    # 8MB chunk twice per inference, and est*w allocated another.
+    x = np.empty((1, 4, DIM_F, DIM_T), dtype=np.float32)
+    est = np.empty((2, DIM_F, DIM_T), dtype=np.complex64)
     t1 = time.time()
     for si, s in enumerate(starts):
-        chunk = spec[:, :DIM_F, s:s + DIM_T]
-        if chunk.shape[2] < DIM_T:
-            chunk = np.pad(chunk, ((0, 0), (0, 0), (0, DIM_T - chunk.shape[2])))
-        x = np.stack([chunk[0].real, chunk[0].imag,
-                      chunk[1].real, chunk[1].imag]).astype(np.float32)[None]
-        y = sess.run(None, {input_name: x})[0][0]
-        est = np.stack([y[0] + 1j * y[1], y[2] + 1j * y[3]]).astype(np.complex64)
         n = min(DIM_T, T - s)
+        chunk = spec[:, :DIM_F, s:s + n]
+        x[0, 0, :, :n] = chunk[0].real
+        x[0, 1, :, :n] = chunk[0].imag
+        x[0, 2, :, :n] = chunk[1].real
+        x[0, 3, :, :n] = chunk[1].imag
+        if n < DIM_T:
+            x[:, :, :, n:] = 0  # reused buffer: no stale tail leak
+        y = sess.run(None, {input_name: x})[0][0]
+        est[0].real = y[0]; est[0].imag = y[1]
+        est[1].real = y[2]; est[1].imag = y[3]
         est[:, :3] = 0  # predicted sub-bass must not cancel kick/bass
-        result[:, :DIM_F, s:s + n] += est[:, :, :n] * w[:n]
+        est *= w
+        result[:, :DIM_F, s:s + n] += est[:, :, :n]
         weight[s:s + n] += w[:n]
         print(si + 1, "/", len(starts), round(time.time() - t1, 1), flush=True)
     del spec, sess

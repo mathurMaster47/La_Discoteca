@@ -37,7 +37,7 @@ if not 1 <= PORT <= 65535:
     # PORT=0 binds a random ephemeral port while start.sh/Funnel wait on the
     # configured one; >65535 died later with a bare OverflowError.
     _fatal_env("PORT=%d" % PORT, "is not a usable port (1-65535)")
-VERSION = "1.4.4"
+VERSION = "1.4.5"
 STARTED_AT = time.time()
 PIN = os.environ.get("LA_DISCOTECA_PIN", "").strip()
 def _env_gb(name, default):
@@ -77,9 +77,15 @@ WATCHDOG_END_GRACE_S = 15    # playing past duration+this => advance/stop
 WATCHDOG_FROZEN_S = 600      # frozen (TV gone) this long => advance/stop
 PIN_MAX_FAILURES = 10        # wrong-PIN attempts per client IP ...
 PIN_WINDOW_S = 300           # ... within this window, then 429 until it slides
-LYRICS_WAIT_S = 60           # hold playback for lyrics at most this long
-# Hold for vocal stripping long enough for ~realtime MDX on a normal song
-# (duration*1.6+30, capped); user Resume/Next/Pause overrides at any time.
+LYRICS_WAIT_S = 180          # hold playback for lyrics at most this long
+# 60s expired before slow LRCLIB (up to ~48s of attempts) + translation
+# (25s cap) could land, and long before Whisper. The waiter now also
+# releases as soon as the lyrics builder finishes with nothing, so this
+# longer cap only bites while lyrics are genuinely still being built.
+# Hold for vocal stripping long enough for the low-RAM Python MDX path
+# (measured ~1.6x song length, plus ffmpeg/model-load overhead), not
+# just ~realtime Rust MDX: duration*2.2+60, capped. A strip that fails
+# releases the hold immediately; user Resume/Next/Pause overrides.
 STRIP_WAIT_MAX_S = 1200
 MDX_MIN_FREE_MB = 350        # MDX may attempt with little free RAM (see below)
 DEMUCS_MIN_FREE_MB = 1200    # PyTorch/Demucs needs far more headroom
@@ -438,17 +444,31 @@ def _update_wait_locked(now=None):
         return False
     now = mono() if now is None else now
     sid = song.get("id")
-    if STATE.get("waiting_lyrics") and (
-            now >= STATE.get("_lyrics_wait_deadline", 0)
-            or valid_lyrics_file(DATA / sid / "lyrics.json", allow_none=True)):
-        STATE["waiting_lyrics"] = False
-    if STATE.get("waiting_strip") and (
-            now >= STATE.get("_strip_wait_deadline", 0)
-            or sid not in _STRIPPING):
-        # Strip thread removes _STRIPPING only after swapping to karaoke
-        # (success) or setting the failure message, so releasing here
-        # never starts the original a beat before the swap.
-        STATE["waiting_strip"] = False
+    lyrics_timed_out = strip_timed_out = False
+    if STATE.get("waiting_lyrics"):
+        lyrics_ready = valid_lyrics_file(DATA / sid / "lyrics.json",
+                                          allow_none=True)
+        lyrics_timed_out = (not lyrics_ready
+                            and now >= STATE.get("_lyrics_wait_deadline", 0)
+                            and sid in _lyrics_inflight)
+        if lyrics_ready or now >= STATE.get("_lyrics_wait_deadline", 0) \
+                or sid not in _lyrics_inflight:
+            # Builder finished with no file (transient Whisper deferral,
+            # relevance drop, error): waiting out the full deadline
+            # could never produce lyrics, it just paused the song.
+            # _queue_lyrics reserves _lyrics_inflight synchronously, so
+            # "not inflight" cannot mean "thread not started yet".
+            STATE["waiting_lyrics"] = False
+    if STATE.get("waiting_strip"):
+        strip_timed_out = (now >= STATE.get("_strip_wait_deadline", 0)
+                           and sid in _STRIPPING)
+        if now >= STATE.get("_strip_wait_deadline", 0) \
+                or sid not in _STRIPPING:
+            # Strip thread removes _STRIPPING only after swapping to
+            # karaoke (success) or setting the failure message, so
+            # releasing here never starts the original a beat before
+            # the swap.
+            STATE["waiting_strip"] = False
     if STATE.get("waiting_lyrics") or STATE.get("waiting_strip"):
         if "%" not in (STATE.get("message") or ""):
             STATE["message"] = _wait_message_locked()
@@ -461,7 +481,26 @@ def _update_wait_locked(now=None):
         STATE["position_at"] = now
         STATE["_pos_frozen"] = _tv_stale()
         STATE["_song_started_mono"] = now
-        if (STATE.get("message") or "").startswith("Waiting"):
+        if strip_timed_out or lyrics_timed_out:
+            # Timeout fallback must not look like success: the old code
+            # left a stale "Stripping vocals… 42% (waiting to start)"
+            # message up while the original played, or silently cleared
+            # "Waiting for lyrics…". Strip/lyrics keep running in the
+            # background and swap/arrive when ready.
+            notes = []
+            if strip_timed_out:
+                notes.append("Vocals not stripped yet — playing original "
+                             "for now; will swap when ready.")
+            if lyrics_timed_out:
+                notes.append("Lyrics not ready yet — playing without "
+                             "them for now.")
+            existing = STATE.get("message") or ""
+            if existing and not existing.startswith(
+                    ("Waiting", "Stripping vocals")):
+                notes.insert(0, existing)  # e.g. strip-failure note
+            STATE["message"] = " ".join(notes)
+        elif (STATE.get("message") or "").startswith(
+                ("Waiting", "Stripping vocals")):
             STATE["message"] = release_message
         # Instrumental landed during the hold but no swap-load was sent
         # for this instance (replay while a previous strip was running):
@@ -1540,15 +1579,30 @@ _lyrics_inflight = set()
 def build_lyrics(folder, sid, title, artist, duration, original, local):
     """Background only: LRCLIB/VTT/Whisper/translation can take minutes and
     must never delay playback. Serialised so Whisper cannot OOM alongside
-    itself; deduped so replaying/queueing the same song five times does not
-    stack five threads behind the lock re-checking the same file."""
-    with LOCK:
-        if sid in _lyrics_inflight: return
-        _lyrics_inflight.add(sid)
+    itself. The _lyrics_inflight reservation is held by _queue_lyrics."""
     try:
         _build_lyrics(folder, sid, title, artist, duration, original, local)
     finally:
         with LOCK: _lyrics_inflight.discard(sid)
+
+def _queue_lyrics(folder, sid, title, artist, duration, original, local):
+    """Reserve _lyrics_inflight synchronously, then spawn the builder.
+    Deduped so replaying/queueing the same song five times does not stack
+    five threads behind LYRICS_LOCK re-checking the same file. Reserving
+    before the spawn (like queue_strip does for _STRIPPING) lets the
+    pause-until-ready waiter treat "not inflight" as "builder finished",
+    never as "builder thread has not started yet". Returns True if a
+    build is running/queued for this song."""
+    with LOCK:
+        if sid in _lyrics_inflight:
+            return True
+        _lyrics_inflight.add(sid)
+    if not _start_thread(build_lyrics,
+                         args=(folder, sid, title, artist, duration,
+                               original, local)):
+        with LOCK: _lyrics_inflight.discard(sid)
+        return False
+    return True
 
 def _build_lyrics(folder, sid, title, artist, duration, original, local):
     with LYRICS_LOCK:
@@ -2287,9 +2341,8 @@ def _process_song(job):
         if not lyrics_file.exists():
             # Lyrics are optional: failing to spawn their thread must not
             # fail the song itself.
-            lyrics_started = _start_thread(
-                build_lyrics,
-                args=(folder, sid, title, artist, duration, original, local))
+            lyrics_started = _queue_lyrics(
+                folder, sid, title, artist, duration, original, local)
         # Hold playback until lyrics are ready (fresh "none" record counts
         # as ready) and, for karaoke, until stripping finishes. Prefetch
         # prepares both during the previous song, so this usually only
@@ -2343,7 +2396,7 @@ def _process_song(job):
                 STATE["_wait_instance"] = instance
                 STATE["_lyrics_wait_deadline"] = now + LYRICS_WAIT_S if wait_lyrics else 0.0
                 STATE["_strip_wait_deadline"] = (
-                    now + min(STRIP_WAIT_MAX_S, max(90.0, duration * 1.6 + 30))
+                    now + min(STRIP_WAIT_MAX_S, max(120.0, duration * 2.2 + 60))
                     if pending_strip else 0.0)
                 STATE["_wait_release_message"] = "" if pending_strip else karaoke_note
                 STATE["status"] = "paused"; STATE["playing"] = False

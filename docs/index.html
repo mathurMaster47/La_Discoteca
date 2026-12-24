@@ -696,14 +696,20 @@ function renderStatus(){
     return;
   }
   if(serverStatus==='processing'){
-    setStatus(serverMessage||'Preparing…','proc');
+    /* Say the silence is expected and self-ending, or it reads as hung. */
+    var pm=serverMessage||'Preparing…';
+    if(pm.indexOf('by itself')<0)pm+='\nIt will start by itself when ready.';
+    setStatus(pm,'proc');
     return;
   }
   if(autoplayBlocked&&wantPlay){
     setStatus('Press OK on the remote to start the sound.','info');
     return;
   }
-  if((serverStatus==='playing'||serverStatus==='paused')&&serverMessage){setStatus(serverMessage,'proc');return;}
+  if((serverStatus==='playing'||serverStatus==='paused')&&serverMessage){
+    /* Paused + a prep message = held until ready, not paused by the user. */
+    setStatus(serverMessage+((serverStatus==='paused'&&serverMessage.indexOf('by itself')<0)
+      ?'\nPaused until it is ready — it will start by itself.':''),'proc');return;}
   if(localStatus&&Date.now()<localStatus.until){
     setStatus(localStatus.text,localStatus.cls);
     return;
@@ -854,7 +860,7 @@ function deckState(s){
 }
 function applyState(s){
   if(!s||typeof s!=='object')return;
-  var _bc=(s.playing?'':(s.status==='idle'?'paused idle':(s.status==='processing'?'paused processing':'paused')))+(document.hidden?' hidden':'');
+  var _bc=(s.playing?'':(s.status==='idle'?'paused idle':((s.status==='processing'||(s.status==='paused'&&s.message))?'paused processing':'paused')))+(document.hidden?' hidden':'');
   if(document.body.className!==_bc)document.body.className=_bc;
   deckState(s);
   serverStatus=s.status||'';

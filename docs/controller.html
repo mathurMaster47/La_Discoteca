@@ -606,12 +606,18 @@ function renderStatus(){
   }
   if(s&&s.status==='processing'){
     st.className='proc';
-    st.innerHTML='<span class="spin"></span>'+esc(s.message||'Preparing…');
+    /* Say the silence is expected and self-ending, or it reads as hung. */
+    var pm=s.message||'Preparing…';
+    if(pm.indexOf('by itself')<0)pm+='\nIt will start by itself when ready.';
+    st.innerHTML='<span class="spin"></span>'+esc(pm);
     return;
   }
   if(s&&(s.status==='playing'||s.status==='paused')&&s.message){
     st.className='proc';
-    st.innerHTML='<span class="spin"></span>'+esc(s.message);
+    /* Paused + a prep message = held until ready, not paused by the user. */
+    st.innerHTML='<span class="spin"></span>'+esc(s.message+
+      ((s.status==='paused'&&s.message.indexOf('by itself')<0)
+        ?'\nPaused until it is ready — it will start by itself.':''));
     return;
   }
   if(localMsg&&Date.now()<localMsg.until){

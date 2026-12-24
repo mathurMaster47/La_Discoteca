@@ -43,24 +43,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let fft = planner.plan_fft_forward(N_FFT);
     let ifft = planner.plan_fft_inverse(N_FFT);
     let mut spec = vec![vec![vec![Complex::new(0f32, 0f32); frames]; BINS]; 2];
+    // One reused FFT buffer: was a fresh 32KB Vec collect per frame
+    // (~15k allocations per 3min song, both directions).
+    let mut buf = vec![Complex::new(0f32, 0f32); N_FFT];
     for ch in 0..2 {
         for f in 0..frames {
-            let mut buf: Vec<Complex<f32>> = (0..N_FFT)
-                .map(|i| {
-                    let idx = f * HOP + i;
-                    let s = if idx < pad {
-                        audio[ch][(pad - idx).min(n - 1)]
-                    } else if idx - pad < n {
-                        audio[ch][idx - pad]
-                    } else {
-                        // Reflect (n-2, n-3, ...), matching np.pad reflect
-                        // in mdx_strip.py; was edge-repeat (n-1, n-2, ...).
-                        let k = idx - pad - n;
-                        audio[ch][n.saturating_sub(2 + k.min(n.saturating_sub(2)))]
-                    };
-                    Complex::new(s * win[i], 0.0)
-                })
-                .collect();
+            for i in 0..N_FFT {
+                let idx = f * HOP + i;
+                let s = if idx < pad {
+                    audio[ch][(pad - idx).min(n - 1)]
+                } else if idx - pad < n {
+                    audio[ch][idx - pad]
+                } else {
+                    // Reflect (n-2, n-3, ...), matching np.pad reflect
+                    // in mdx_strip.py; was edge-repeat (n-1, n-2, ...).
+                    let k = idx - pad - n;
+                    audio[ch][n.saturating_sub(2 + k.min(n.saturating_sub(2)))]
+                };
+                buf[i] = Complex::new(s * win[i], 0.0);
+            }
             fft.process(&mut buf);
             for b in 0..BINS {
                 spec[ch][b][f] = buf[b];
@@ -158,15 +159,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     for ch in 0..2 {
         for f in 0..frames {
-            let mut buf: Vec<Complex<f32>> = (0..N_FFT)
-                .map(|b| {
-                    if b < BINS {
-                        result[ch][b][f]
-                    } else {
-                        result[ch][N_FFT - b][f].conj()
-                    }
-                })
-                .collect();
+            for b in 0..N_FFT {
+                buf[b] = if b < BINS {
+                    result[ch][b][f]
+                } else {
+                    result[ch][N_FFT - b][f].conj()
+                };
+            }
             ifft.process(&mut buf);
             for i in 0..N_FFT {
                 out[ch][f * HOP + i] += buf[i].re / N_FFT as f32 * win[i];
