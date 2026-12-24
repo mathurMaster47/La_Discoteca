@@ -1,4 +1,4 @@
-# 🪩 La Discoteca v1.3.15
+# 🪩 La Discoteca v1.4.0
 
 Karaoke: **TV = display + speaker**, **tablet/phone/laptop = controller**,
 **Chromebook (or Raspberry Pi 5 4GB) = server** that does the processing.
@@ -287,8 +287,16 @@ volume and the karaoke toggle also persist on the controller device.
 ## Features
 
 - Paste a YouTube link in any language; karaoke mode strips vocals with
-  Demucs (`htdemucs`, two-stems, segmented for low RAM, one song at a time,
-  cached by video id). Non-karaoke mode plays the original extracted audio.
+  our Rust MDX-Net stripper (`rust-stripper/`, ort ONNX, UVR_MDXNET_KARA
+  29MB model in `models/`, instrumental = original − 1.05×predicted vocals;
+  Python ONNX fallback `server/mdx_strip.py`, then Demucs fallback).
+  Benchmarked on the N100 Chromebook, 20s clip: Rust MDX 20.5s, Python MDX
+  34s, Demucs 168s, MDX Inst_HQ_3 156s. Centre-cancel (K12 trick) was
+  removed: vocals not stripped well enough. Original plays while stripping,
+  karaoke swaps in place when ready. Non-karaoke plays original audio.
+  Training our own model: feasible later (small U-Net spectrogram mask,
+  MUSDB18 + Demucs-distilled targets, ONNX export), but days of training
+  for likely worse quality than MDX — not worth it vs Rust inference now.
 - Lyrics: LRCLIB synced → LRCLIB plain → YouTube transcript → Whisper
   tiny/base; original + Devanagari→Roman transliteration + translation
   (free MyMemory endpoint, no key; override with `TRANSLATE_URL`, disable
@@ -319,7 +327,7 @@ private-network preflights.
 - YouTube extraction is via yt-dlp for personal use; YouTube may
   block/throttle, Premium does not provide a download API. Home IPs work far
   better than cloud IPs.
-- Processing time: Demucs ≈ 1–3× song length first play; cached after that.
+- Processing time: Rust MDX ≈ 1× song length first play; deleted after done (favourites kept).
 - Lyrics quality depends on LRCLIB coverage; Whisper/transcript fallback is
   approximate. Translation uses a free rate-limited endpoint.
 - TV UI targets Chromium 68 (webOS 5): no optional chaining/nullish

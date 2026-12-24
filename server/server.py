@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """La Discoteca server — Pi 5 / Chromebook. Stdlib HTTP, optional yt-dlp/demucs/whisper."""
-import json, os, re, sys, html, time, threading, subprocess, shutil, mimetypes, urllib.request, urllib.parse, urllib.error, hmac, hashlib, signal, socket, unicodedata
+import json, os, re, sys, html, shlex, time, threading, subprocess, shutil, mimetypes, urllib.request, urllib.parse, urllib.error, hmac, hashlib, signal, socket, unicodedata
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -37,7 +37,7 @@ if not 1 <= PORT <= 65535:
     # PORT=0 binds a random ephemeral port while start.sh/Funnel wait on the
     # configured one; >65535 died later with a bare OverflowError.
     _fatal_env("PORT=%d" % PORT, "is not a usable port (1-65535)")
-VERSION = "1.3.15"
+VERSION = "1.4.0"
 STARTED_AT = time.time()
 PIN = os.environ.get("LA_DISCOTECA_PIN", "").strip()
 def _env_gb(name, default):
@@ -1565,35 +1565,72 @@ def _instrumental_file(folder):
             pass
     return None
 
-def make_fast_instrumental(folder, original, duration):
-    """K12 centre-cancellation: L-R kills centre vocals instantly.
-    Bass/kick are centre too, so keep <120Hz mono and cancel only above.
-    Seconds via ffmpeg vs minutes of Demucs; Demucs swaps in later."""
-    fast = folder / "instrumental_fast.mp3"
-    if fast.is_file() and valid_audio(fast) and (not duration or not ffprobe_available()
-            or duration_close(probed_duration_cached(fast), duration)):
-        return fast
-    if not shutil.which("ffmpeg"):
-        return None
-    tmp = folder / ("instrumental_fast.%d.tmp.mp3" % threading.get_ident())
-    filt = ("[0:a]asplit=2[low][high];"
-            "[low]lowpass=f=120,pan=stereo|c0=0.5*c0+0.5*c1|c1=0.5*c0+0.5*c1[bass];"
-            "[high]highpass=f=120,pan=stereo|c0=c0-c1|c1=c0-c1[diff];"
-            "[bass][diff]amix=inputs=2:normalize=0,alimiter=limit=0.95[out]")
-    r = run(["ffmpeg", "-y", "-v", "error", "-i", str(original),
-             "-filter_complex", filt, "-map", "[out]",
-             "-codec:a", "libmp3lame", "-b:a", "192k", str(tmp)],
-            timeout=120)
-    if r.returncode == 0 and tmp.is_file() and valid_audio(tmp):
-        tmp.replace(fast); Path(str(tmp)+".ok").unlink(missing_ok=True)
-        return fast
-    tmp.unlink(missing_ok=True); fast.unlink(missing_ok=True)
-    log("fast instrumental failed:", (r.stderr or "")[-200:])
+def _mdx_model():
+    for cand in [os.environ.get("LA_DISCOTECA_MDX_MODEL"),
+                 str(ROOT.parent / "models" / "UVR_MDXNET_KARA.onnx"),
+                 str(Path.home() / ".local/share/la-discoteca/UVR_MDXNET_KARA.onnx")]:
+        if cand and Path(cand).is_file():
+            return Path(cand)
     return None
 
+def strip_vocals_mdx(folder, original, duration, cancel_check=None, progress=None):
+    """Rust MDX-Net KARA stripper (~realtime on N100, benchmarked 20.5s/20s
+    vs Demucs 168s/20s). Falls back to Python ONNX, then Demucs."""
+    model = _mdx_model()
+    if not model or not shutil.which("ffmpeg"):
+        return False
+    target = folder / "instrumental.mp3"
+    tmp = folder / "instrumental.tmp.mp3"
+    rust = shutil.which("discoteca-strip") or str(Path.home() / ".apps/discoteca-strip")
+    started = mono(); expected = max(15.0, (duration or 180) * 1.05)
+    stop_evt = threading.Event()
+    def _tick():
+        while not stop_evt.wait(3):
+            if progress:
+                try: progress(min(95, int((mono()-started)/expected*100)))
+                except Exception: pass
+    threading.Thread(target=_tick, daemon=True).start()
+    try:
+        if Path(rust).is_file():
+            raw_in, raw_out = folder/"mdx_in.raw", folder/"mdx_out.raw"
+            r = run(["ffmpeg","-y","-v","error","-i",str(original),"-f","f32le",
+                     "-ac","2","-ar","44100",str(raw_in)], timeout=120, cancel_check=cancel_check)
+            if r.returncode != 0: return False
+            r = run(["sh","-c", "%s %s < %s > %s" % (
+                        shlex.quote(rust), shlex.quote(str(model)),
+                        shlex.quote(str(raw_in)), shlex.quote(str(raw_out)))],
+                    timeout=DEMUCS_TIMEOUT_S, cancel_check=cancel_check)
+            raw_in.unlink(missing_ok=True)
+            if r.returncode != 0:
+                raw_out.unlink(missing_ok=True); return False
+            r = run(["ffmpeg","-y","-v","error","-f","f32le","-ac","2","-ar","44100",
+                     "-i",str(raw_out),"-codec:a","libmp3lame","-b:a","192k",str(tmp)],
+                    timeout=180, cancel_check=cancel_check)
+            raw_out.unlink(missing_ok=True)
+        else:
+            r = run([sys.executable, str(ROOT/"mdx_strip.py"), str(original),
+                     str(model), str(tmp)], timeout=DEMUCS_TIMEOUT_S,
+                    cancel_check=cancel_check)
+    finally:
+        stop_evt.set()
+    if r.returncode == 0 and valid_audio(tmp) and (not duration or not ffprobe_available()
+            or duration_close(probed_duration_cached(tmp), duration)):
+        tmp.replace(target); Path(str(tmp)+".ok").unlink(missing_ok=True)
+        (folder/"instrumental.failed.json").unlink(missing_ok=True)
+        if progress:
+            try: progress(100)
+            except Exception: pass
+        return True
+    tmp.unlink(missing_ok=True)
+    log("mdx strip failed, falling back to Demucs:", (r.stderr or "")[-200:])
+    return False
+
 def strip_vocals(folder, original, duration, cancel_check=None, progress=None):
-    """Demucs -> instrumental.mp3 (192k, ~10x smaller than WAV over Funnel).
-    Returns True on success. progress(pct) called while running."""
+    """MDX (fast) -> Demucs (fallback) instrumental.mp3."""
+    if strip_vocals_mdx(folder, original, duration, cancel_check, progress):
+        return True
+    if cancel_check and cancel_check():
+        return False
     outdir = folder / "demucs"
     shutil.rmtree(outdir, ignore_errors=True)
     started = mono()
@@ -1942,7 +1979,6 @@ def _process_song(job):
         audio_file = original
         karaoke_note = ""
         pending_strip = False
-        fast_mode = False
         if karaoke:
             instrumental = _instrumental_file(folder)
             if instrumental is not None and (not valid_audio(instrumental)
@@ -1956,13 +1992,8 @@ def _process_song(job):
             elif not duration or duration > DEMUCS_MAX_S or not STATE["deps"]["demucs"] \
                     or _demucs_recently_failed(folder, original) \
                     or (free_ram_mb() < 1200 and not prefetch):
-                # No Demucs (now): K12 centre-cancel still beats original.
-                fast = make_fast_instrumental(folder, original, duration) if not prefetch else None
-                if fast is not None:
-                    audio_file = fast; fast_mode = True
-                else:
-                    karaoke_note = "Vocals NOT stripped. Playing original."
-                    karaoke = False
+                karaoke_note = "Vocals NOT stripped. Playing original."
+                karaoke = False
             elif prefetch:
                 # Nobody waiting: strip now so queue advance is instant.
                 # STRIP_LOCK: background swap-strip must not run a second
@@ -1975,10 +2006,8 @@ def _process_song(job):
                 else:
                     karaoke = False
             else:
-                # Instant K12 centre-cancel now, Demucs swaps in when ready.
-                fast = make_fast_instrumental(folder, original, duration)
-                if fast is not None:
-                    audio_file = fast; fast_mode = True
+                # Original plays while the real stripper works; swap in
+                # place when ready. No centre-cancel: quality too low.
                 karaoke_note = "Stripping vocals… 0%"
                 pending_strip = True
 
@@ -2017,8 +2046,7 @@ def _process_song(job):
             # single command slot before the TV polled (volume/pause race).
             song = {"id": sid, "title": title, "artist": artist, "duration": duration,
                     "karaoke": karaoke, "instance": instance,
-                    "audio_url": "/audio/" + sid + ("?mode=fast" if fast_mode else
-                                 "?mode=karaoke" if karaoke else "?mode=original")
+                    "audio_url": "/audio/" + sid + ("?mode=karaoke" if karaoke else "?mode=original")
                                  + "&v=%d" % instance,
                     "lyrics_url": "/lyrics/" + sid}
             STATE["song"] = song; STATE["status"] = "playing"; STATE["playing"] = True
@@ -2588,12 +2616,7 @@ class Handler(BaseHTTPRequestHandler):
             folder = DATA / sid
             f = None
             if mode == "karaoke":
-                f = _instrumental_file(folder) or (
-                    folder / "instrumental_fast.mp3"
-                    if (folder / "instrumental_fast.mp3").is_file() else None)
-            elif mode == "fast":
-                cand = folder / "instrumental_fast.mp3"
-                f = cand if cand.is_file() else _instrumental_file(folder)
+                f = _instrumental_file(folder)
             if f is None:
                 # Karaoke requested but no instrumental (stripping failed /
                 # not done yet): play the original instead of 404 silence.

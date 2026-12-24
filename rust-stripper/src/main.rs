@@ -1,0 +1,151 @@
+// discoteca-strip: MDX-Net ONNX instrumental inference in Rust.
+// stdin: interleaved f32le stereo 44.1kHz. stdout: same, vocals removed.
+// Usage: discoteca-strip <model.onnx> < in.raw > out.raw
+use ort::{environment::Environment, session::Session, value::Tensor};
+use rustfft::{num_complex::Complex, FftPlanner};
+use std::io::{Read, Write};
+
+const N_FFT: usize = 4096;
+const HOP: usize = 1024;
+const DIM_F: usize = 2048;
+const DIM_T: usize = 256;
+const BINS: usize = N_FFT / 2 + 1;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let model = std::env::args().nth(1).expect("usage: discoteca-strip <model.onnx>");
+    let mut raw = Vec::new();
+    std::io::stdin().read_to_end(&mut raw)?;
+    let n = raw.len() / 8;
+    let mut audio = vec![vec![0f32; n], vec![0f32; n]];
+    for i in 0..n {
+        for ch in 0..2 {
+            let o = i * 8 + ch * 4;
+            audio[ch][i] = f32::from_le_bytes(raw[o..o + 4].try_into().unwrap());
+        }
+    }
+    let win: Vec<f32> = (0..N_FFT)
+        .map(|i| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / (N_FFT - 1) as f32).cos())
+        .collect();
+    let pad = N_FFT / 2;
+    let frames = 1 + n / HOP;
+    // spec[ch][bin][frame]
+    let mut planner = FftPlanner::<f32>::new();
+    let fft = planner.plan_fft_forward(N_FFT);
+    let ifft = planner.plan_fft_inverse(N_FFT);
+    let mut spec = vec![vec![vec![Complex::new(0f32, 0f32); frames]; BINS]; 2];
+    for ch in 0..2 {
+        for f in 0..frames {
+            let mut buf: Vec<Complex<f32>> = (0..N_FFT)
+                .map(|i| {
+                    let idx = f * HOP + i;
+                    let s = if idx < pad {
+                        audio[ch][(pad - idx).min(n - 1)]
+                    } else if idx - pad < n {
+                        audio[ch][idx - pad]
+                    } else {
+                        audio[ch][n - 1 - ((idx - pad - n).min(n - 1))]
+                    };
+                    Complex::new(s * win[i], 0.0)
+                })
+                .collect();
+            fft.process(&mut buf);
+            for b in 0..BINS {
+                spec[ch][b][f] = buf[b];
+            }
+        }
+    }
+    let env = ort::init().build()?;
+    let mut session = Session::builder(&env)?
+        .with_intra_threads(4)?
+        .commit_from_file(model)?;
+    let mut result = spec.clone();
+    for b in 0..DIM_F {
+        for f in 0..frames {
+            result[0][b][f] = Complex::new(0.0, 0.0);
+            result[1][b][f] = Complex::new(0.0, 0.0);
+        }
+    }
+    let mut weight = vec![0f32; frames];
+    let step = 224;
+    let mut starts: Vec<usize> = (0..frames.saturating_sub(DIM_T) + 1).step_by(step).collect();
+    if frames > DIM_T && *starts.last().unwrap() != frames - DIM_T {
+        starts.push(frames - DIM_T);
+    }
+    if starts.is_empty() {
+        starts.push(0);
+    }
+    for &s in &starts {
+        let mut x = vec![0f32; 4*DIM_F*DIM_T];
+        let idx = |c:usize,b:usize,t:usize| (c*DIM_F+b)*DIM_T+t;
+        for b in 0..DIM_F {
+            for t in 0..DIM_T {
+                if s + t < frames {
+                    x[idx(0,b,t)] = spec[0][b][s + t].re;
+                    x[idx(1,b,t)] = spec[0][b][s + t].im;
+                    x[idx(2,b,t)] = spec[1][b][s + t].re;
+                    x[idx(3,b,t)] = spec[1][b][s + t].im;
+                }
+            }
+        }
+        let outputs = session.run(ort::inputs![Tensor::from_array(([1usize,4,DIM_F,DIM_T], x))?])?;
+        let (_shape, y) = outputs[0].try_extract_tensor::<f32>()?;
+        let w: Vec<f32> = (0..DIM_T)
+            .map(|i| 0.1 + 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / (DIM_T - 1) as f32).cos())
+            .collect();
+        for b in 0..DIM_F {
+            for t in 0..DIM_T {
+                if s + t < frames {
+                    result[0][b][s + t] += Complex::new(y[idx(0,b,t)], y[idx(1,b,t)]) * w[t];
+                    result[1][b][s + t] += Complex::new(y[idx(2,b,t)], y[idx(3,b,t)]) * w[t];
+                }
+            }
+        }
+        for t in 0..DIM_T {
+            if s + t < frames {
+                weight[s + t] += w[t];
+            }
+        }
+        eprintln!("chunk {} done", s);
+    }
+    for ch in 0..2 {
+        for b in 0..DIM_F {
+            for f in 0..frames {
+                result[ch][b][f] /= weight[f].max(1e-8);
+            }
+        }
+    }
+    let total = N_FFT + HOP * (frames - 1);
+    let mut out = vec![vec![0f32; total]; 2];
+    let mut norm = vec![0f32; total];
+    for f in 0..frames {
+        for i in 0..N_FFT {
+            norm[f * HOP + i] += win[i] * win[i];
+        }
+    }
+    for ch in 0..2 {
+        for f in 0..frames {
+            let mut buf: Vec<Complex<f32>> = (0..N_FFT)
+                .map(|b| {
+                    if b < BINS {
+                        result[ch][b][f]
+                    } else {
+                        result[ch][N_FFT - b][f].conj()
+                    }
+                })
+                .collect();
+            ifft.process(&mut buf);
+            for i in 0..N_FFT {
+                out[ch][f * HOP + i] += buf[i].re / N_FFT as f32 * win[i];
+            }
+        }
+    }
+    let mut bytes = Vec::with_capacity(n * 8);
+    for i in 0..n {
+        for ch in 0..2 {
+            let v = audio[ch][i] - 1.05 * out[ch][pad + i] / norm[pad + i].max(1e-8);
+            bytes.extend_from_slice(&v.clamp(-1.0, 1.0).to_le_bytes());
+        }
+    }
+    std::io::stdout().write_all(&bytes)?;
+    Ok(())
+}

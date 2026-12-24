@@ -7,3 +7,5 @@ demucs
 faster-whisper
 # optional, better Hindi transliteration:
 # indic-transliteration
+onnxruntime
+numpy
