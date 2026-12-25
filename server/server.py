@@ -37,7 +37,7 @@ if not 1 <= PORT <= 65535:
     # PORT=0 binds a random ephemeral port while start.sh/Funnel wait on the
     # configured one; >65535 died later with a bare OverflowError.
     _fatal_env("PORT=%d" % PORT, "is not a usable port (1-65535)")
-VERSION = "1.6.11"
+VERSION = "1.6.12"
 STARTED_AT = time.time()
 PIN = os.environ.get("LA_DISCOTECA_PIN", "").strip()
 def _env_gb(name, default):
@@ -991,6 +991,20 @@ def clean_title(title):
 
 def clean_artist(artist):
     return re.sub(r'\s*-\s*Topic$', '', artist or '').strip()
+
+_ALREADY_INSTRUMENTAL = re.compile(
+    r'(?i)(\b(karaok[eé]|instrumental|backing[-\s]?track|'
+    r'minus[-\s]?(one|track)|off[-\s]?vocal|no[-\s]?vocals?|'
+    r'without[-\s]+vocals?|vocals?[-\s]+(removed|stripped)|'
+    r'sing[-\s]?along[-\s]+track)\b|[\(\[]\s*inst\.?\s*[\)\]])')
+def already_instrumental(title, artist=""):
+    """Title (or karaoke-channel artist) says the upload is already a
+    karaoke/instrumental/backing track: stripping it again wastes a
+    minute and a cloud separation, and can only make it worse. Play
+    it as-is; lyrics are still fetched (clean_title strips the
+    karaoke packaging for the LRCLIB search)."""
+    return bool(_ALREADY_INSTRUMENTAL.search(title or "")
+                or _ALREADY_INSTRUMENTAL.search(artist or ""))
 
 def _is_packaging_artist(artist):
     """Channel names that are not the singer: 'Barsati Studio' as artist
@@ -4144,7 +4158,17 @@ def _process_song(job):
         audio_file = original
         karaoke_note = ""
         pending_strip = False
-        if karaoke:
+        # Already a karaoke/instrumental/backing track: play the upload
+        # as-is, no stripping, no strip-wait hold. karaoke stays True
+        # (that is what the user asked for); only the audio source is
+        # the original file. Lyrics below are unaffected. Checked
+        # against job_title too: cached audio with missing meta has
+        # only the search-result title to go on.
+        as_is = bool(karaoke) and (already_instrumental(title, artist)
+                                   or already_instrumental(job_title))
+        if as_is:
+            log("already karaoke/instrumental, skipping vocal strip:", title)
+        elif karaoke:
             instrumental = _instrumental_current(folder)
             if instrumental is not None and (not valid_audio(instrumental)
                     or (duration and ffprobe_available()
@@ -4234,7 +4258,10 @@ def _process_song(job):
             # single command slot before the TV polled (volume/pause race).
             song = {"id": sid, "title": title, "artist": artist, "duration": duration,
                     "karaoke": karaoke, "instance": instance,
-                    "audio_url": "/audio/" + sid + ("?mode=karaoke" if karaoke else "?mode=original")
+                    # as_is: force mode=original so a stale cached
+                    # instrumental from an earlier strip is not served
+                    # instead of the karaoke track itself.
+                    "audio_url": "/audio/" + sid + ("?mode=karaoke" if karaoke and not as_is else "?mode=original")
                                  + "&v=%d" % instance,
                     "lyrics_url": "/lyrics/" + sid}
             STATE["song"] = song
