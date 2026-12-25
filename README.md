@@ -336,6 +336,20 @@ volume and the karaoke toggle also persist on the controller device.
   controller (persisted, POST /transliteration). Start command on
   Chromebook: ladiscoteca
   v1.6.6: no translation line -- original + transliteration only.
+  v1.6.7: Free.ai verified live (Perfect 264s: POST /v1/music/separate/
+  synchronous ~106s, total strip 114s; /v1/audio/separate/ 404s; stem
+  URLs are relative paths). Quality parity with MVSep on same song
+  (RMS ratio 0.822 vs 0.821, correlation 0.9975). tokens field was
+  14187 for 264s (~54/s), so the 30k/day free pool is ~2 long songs,
+  not ~10 -- MVSep stays primary. Groq Whisper lyrics fallback
+  (GROQ_API_KEY, whisper-large-v3-turbo) after LRCLIB/captions,
+  before local Whisper; runs during stripping (no CPU fight).
+  Local Whisper was silently broken (PyAV metadata_errors TypeError
+  in faster-whisper decode -- Jhumka Patola got no lyrics): audio is
+  now pre-decoded to raw 16k mono via ffmpeg and passed as an array.
+  Old "none" lyrics records rebuild once (lyrics_v/groq_tried).
+  TV: clean song title only (no YouTube/channel junk), subtle
+  loading dots instead of stripping %/paused-waiting text.
   Local KARA progressive (only if cloud-only opted out): UVR_MDXNET_3_9662 (all-vocals)
   measured 73s per 20s Sapphire clip on N100 (3.7x realtime, centre RMS
   0.225 vs KARA 0.246 vs orig 0.307) -- cleaner but too slow; available

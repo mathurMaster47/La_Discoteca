@@ -26,6 +26,13 @@ html,body{margin:0;height:100%;background:#050510;color:#fff;overflow:hidden;
 #status.err{display:block;color:#ffb3c0;border-color:rgba(255,107,129,.65)}
 #status.proc{display:block}
 #status.info{display:block;color:#bfe9ff;border-color:rgba(0,209,255,.5)}
+#loading{position:fixed;left:50%;bottom:calc(38vmin + 252px);-webkit-transform:translateX(-50%);transform:translateX(-50%);z-index:9;display:none;text-align:center}
+#loading span{display:inline-block;width:14px;height:14px;margin:0 7px;border-radius:50%;background:#ff2e88;opacity:.25;
+ -webkit-animation:loadPulse 1.2s ease-in-out infinite;animation:loadPulse 1.2s ease-in-out infinite}
+#loading span:nth-child(2){background:#b44dff;-webkit-animation-delay:.2s;animation-delay:.2s}
+#loading span:nth-child(3){background:#00d1ff;-webkit-animation-delay:.4s;animation-delay:.4s}
+@-webkit-keyframes loadPulse{0%,100%{opacity:.2;-webkit-transform:scale(.8)}50%{opacity:1;-webkit-transform:scale(1.25)}}
+@keyframes loadPulse{0%,100%{opacity:.2;transform:scale(.8)}50%{opacity:1;transform:scale(1.25)}}
 /* ---------- DJ controller deck ---------- */
 #deck{position:fixed;left:50%;bottom:3vh;z-index:1;display:flex;align-items:stretch;
  -webkit-transform:translateX(-50%);transform:translateX(-50%);
@@ -218,6 +225,7 @@ body.paused #eq span{-webkit-animation-play-state:paused;animation-play-state:pa
  .xCap{height:30px;margin-top:-15px}
  #connDetail{top:98px;font-size:21px}
  #status{font-size:22px;bottom:calc(32vmin + 176px)}
+ #loading{bottom:calc(32vmin + 196px)}
  #settings{padding:24px 30px}
  #settings h2{font-size:28px;margin-bottom:12px}
  #settings .lbl{font-size:18px;margin:10px 0 6px}
@@ -245,6 +253,7 @@ body.paused #eq span{-webkit-animation-play-state:paused;animation-play-state:pa
  #nextUp{top:14px;left:16px;font-size:14px;padding:7px 12px}
  #connDetail{top:82px;font-size:17px}
  #status{font-size:18px;bottom:calc(29vmin + 148px);padding:13px 18px}
+ #loading{bottom:calc(29vmin + 168px)}
  #settings{padding:22px 28px}
  #settings h2{font-size:27px;margin-bottom:10px}
  #settings .lbl{font-size:17px;margin:9px 0 6px}
@@ -298,14 +307,14 @@ body.paused #eq span{-webkit-animation-play-state:paused;animation-play-state:pa
  #connDetail{top:120px}
 }
 body.hidden .disc,body.hidden .shine,body.hidden .jogRing,body.hidden #eq span,body.hidden .seg,body.hidden .pad.lit{-webkit-animation-play-state:paused;animation-play-state:paused}
-@media(prefers-reduced-motion:reduce){.disc,.shine,.jogRing,#eq span,.seg,.pad.lit{-webkit-animation:none;animation:none}}
+@media(prefers-reduced-motion:reduce){.disc,.shine,.jogRing,#eq span,.seg,.pad.lit,#loading span{-webkit-animation:none;animation:none}}
 .line:not(.active) .translit,.line:not(.active) .trans{opacity:.55}
 </style></head><body class="paused idle">
 <div id="bg"></div>
 <div id="deck"><div class="deckSide" id="sideL"><div class="platterWrap"><div class="jogRing"></div><div id="discL" class="disc"><div class="marker"></div></div><div class="shine"></div></div><div class="pads"><div class="pad lit" style="-webkit-animation-delay:-0.00s;animation-delay:-0.00s"></div><div class="pad"></div><div class="pad alt"></div><div class="pad lit" style="-webkit-animation-delay:-0.57s;animation-delay:-0.57s"></div><div class="pad"></div><div class="pad alt lit" style="-webkit-animation-delay:-0.95s;animation-delay:-0.95s"></div><div class="pad"></div><div class="pad"></div></div></div><div id="mixer"><div class="knobRow"><div class="knobCol l"><div class="knob" style="-webkit-transform:rotate(38deg);transform:rotate(38deg)"></div><div class="knob" style="-webkit-transform:rotate(-22deg);transform:rotate(-22deg)"></div><div class="knob" style="-webkit-transform:rotate(55deg);transform:rotate(55deg)"></div></div><div class="vuCol"><div class="knob big" id="knobMaster" style="-webkit-transform:rotate(24deg);transform:rotate(24deg)"></div><div class="vuWrap"><div class="vu"><div class="seg" style="-webkit-animation-delay:-0.00s;animation-delay:-0.00s"></div><div class="seg" style="-webkit-animation-delay:-0.09s;animation-delay:-0.09s"></div><div class="seg" style="-webkit-animation-delay:-0.18s;animation-delay:-0.18s"></div><div class="seg" style="-webkit-animation-delay:-0.27s;animation-delay:-0.27s"></div><div class="seg" style="-webkit-animation-delay:-0.36s;animation-delay:-0.36s"></div><div class="seg" style="-webkit-animation-delay:-0.45s;animation-delay:-0.45s"></div><div class="seg" style="-webkit-animation-delay:-0.54s;animation-delay:-0.54s"></div><div class="seg" style="-webkit-animation-delay:-0.63s;animation-delay:-0.63s"></div></div><div class="vu"><div class="seg" style="-webkit-animation-delay:-0.31s;animation-delay:-0.31s"></div><div class="seg" style="-webkit-animation-delay:-0.40s;animation-delay:-0.40s"></div><div class="seg" style="-webkit-animation-delay:-0.49s;animation-delay:-0.49s"></div><div class="seg" style="-webkit-animation-delay:-0.58s;animation-delay:-0.58s"></div><div class="seg" style="-webkit-animation-delay:-0.67s;animation-delay:-0.67s"></div><div class="seg" style="-webkit-animation-delay:-0.76s;animation-delay:-0.76s"></div><div class="seg" style="-webkit-animation-delay:-0.85s;animation-delay:-0.85s"></div><div class="seg" style="-webkit-animation-delay:-0.94s;animation-delay:-0.94s"></div></div></div></div><div class="knobCol r"><div class="knob" style="-webkit-transform:rotate(-40deg);transform:rotate(-40deg)"></div><div class="knob" style="-webkit-transform:rotate(26deg);transform:rotate(26deg)"></div><div class="knob" style="-webkit-transform:rotate(12deg);transform:rotate(12deg)"></div></div></div><div id="eq"></div><div class="faderRow"><div class="fader"><div class="faderCap" id="faderVol" style="top:20%"></div></div><div class="fader r"><div class="faderCap" id="faderOff" style="top:50%"></div></div></div><div class="xWrap"><div class="xFader"><div class="xCap" id="xCap" style="left:0%"></div></div></div></div><div class="deckSide" id="sideR"><div class="platterWrap"><div class="jogRing"></div><div id="discR" class="disc"><div class="marker"></div></div><div class="shine"></div></div><div class="pads"><div class="pad"></div><div class="pad lit" style="-webkit-animation-delay:-0.19s;animation-delay:-0.19s"></div><div class="pad alt"></div><div class="pad"></div><div class="pad lit" style="-webkit-animation-delay:-0.76s;animation-delay:-0.76s"></div><div class="pad alt"></div><div class="pad lit" style="-webkit-animation-delay:-1.14s;animation-delay:-1.14s"></div><div class="pad"></div></div></div></div>
 <div id="title">LA DISCOTECA</div><div id="song"></div>
 <div id="lyrics"><div id="lineWrap"></div></div>
-<div id="status" aria-live="polite"></div>
+<div id="status" aria-live="polite"></div><div id="loading" aria-hidden="true"><span></span><span></span><span></span></div>
 <div id="progress"></div>
 <div id="conn">Checking server…</div><div id="nextUp"></div>
 <div id="connDetail" aria-live="polite"></div>
@@ -689,17 +698,48 @@ function setStatus(text,cls){
   s.className=cls||'info';
   s.textContent=text;
 }
+
+/* Clean display title: YouTube titles carry channel/packaging junk
+   ("Jhumka Patola 💃🔥 | New Bollywood Dance Song | Trending...").
+   TV shows the song, not the upload. */
+function cleanDisplayTitle(song){
+  var t=(song&&song.title)?String(song.title):'';
+  t=t.replace(/[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}]/gu,' ');
+  t=t.replace(/[#][^\s#]+/g,' ');
+  t=t.replace(/[\(\[][^\)\]]*(official|lyrics?|video|audio|hd|4k|8k|visualiser|visualizer|mv|full song|karaoke|instrumental|backing track|on screen|trailer|teaser|remix|cover|sped up|slowed|reverb|bass boosted|whatsapp status|status video|trending|viral|new song|latest)[^\)\]]*[\)\]]/gi,' ');
+  var parts=t.split('|');
+  t=parts[0];
+  for(var i=0;i<parts.length;i++){
+    var seg=parts[i].trim();
+    if(seg&&!/^(new|latest|trending|viral|official|full|hd|4k)/i.test(seg)){t=seg;break;}
+  }
+  t=t.replace(/\s+[-–—]\s*(official\s*)?(video|audio|lyrics?|song|music video|trailer|teaser).*$/i,'');
+  t=t.replace(/\s{2,}/g,' ').replace(/^[\s\-–—:·|]+|[\s\-–—:·|]+$/g,'').trim();
+  var dash=t.split(/\s+[-–—]\s+/);
+  if(dash.length>=2&&dash[0].length<=40&&dash[1].length>=2){
+    /* "Artist - Song (ft. X)" -> "Song (ft. X) — Artist" */
+    t=dash.slice(1).join(' - ').trim()+' — '+dash[0].trim();
+  }
+  if(t.length>64)t=t.slice(0,63).replace(/\s+\S*$/,'')+'…';
+  return t||'';
+}
+function setLoading(on){
+  var l=el('loading');if(l)l.style.display=on?'block':'none';
+}
 function renderStatus(){
+  var preparing=serverStatus==='processing'||
+    ((serverStatus==='playing'||serverStatus==='paused')&&serverMessage&&
+     /stripping|waiting|preparing|downloading|lyrics/i.test(serverMessage));
+  setLoading(!!preparing);
   if(serverStatus==='error'){
     setStatus((serverMessage||'Something went wrong')+
       '\nOn the controller, check the link and press Play again. If every song fails, restart the server on the Chromebook.','err');
     return;
   }
   if(serverStatus==='processing'){
-    /* Say the silence is expected and self-ending, or it reads as hung. */
-    var pm=serverMessage||'Preparing…';
-    if(pm.indexOf('by itself')<0)pm+='\nIt will start by itself when ready.';
-    setStatus(pm,'proc');
+    /* Subtle loading dots only: no stripping % / waiting text on TV
+       (the controller shows the detail). */
+    setStatus('');
     return;
   }
   if(autoplayBlocked&&wantPlay){
@@ -707,9 +747,9 @@ function renderStatus(){
     return;
   }
   if((serverStatus==='playing'||serverStatus==='paused')&&serverMessage){
-    /* Paused + a prep message = held until ready, not paused by the user. */
-    setStatus(serverMessage+((serverStatus==='paused'&&serverMessage.indexOf('by itself')<0)
-      ?'\nPaused until it is ready — it will start by itself.':''),'proc');return;}
+    /* Held until ready: dots only, no paused/waiting text on TV. */
+    if(preparing){setStatus('');return;}
+    setStatus(serverMessage,'proc');return;}
   if(localStatus&&Date.now()<localStatus.until){
     setStatus(localStatus.text,localStatus.cls);
     return;
@@ -793,7 +833,7 @@ function loadSong(song,autoplay,startPos,preserve){
   if(typeof song.duration==='number'&&song.duration>0)currentDuration=song.duration;
   currentKey=song.id+'|'+(song.instance||'')+'|'+song.audio_url;endedKey=null;if(!preserve)manualOffset=0;pendingSeek=preserve?(audio.currentTime||startPos||null):((typeof startPos==='number'&&startPos>0.75)?startPos:null);audioRetryDone=false;
   audioErrorFor='';
-  el('song').textContent=(song.title||'')+(song.artist?' — '+song.artist:'');
+  el('song').textContent=cleanDisplayTitle(song);
   el('song').title=el('song').textContent;
   if(!preserve){lines=[];synced=false;renderLyrics();} /* swap keeps lyrics */
   audio.src=withPin(absoluteUrl(song.audio_url));
@@ -865,7 +905,7 @@ function applyState(s){
   deckState(s);
   serverStatus=s.status||'';
   serverMessage=s.message||'';
-  var nu=(s.queue&&s.queue.length)?('Up next: '+(s.queue[0].title||'Song')):'';
+  var nu=(s.queue&&s.queue.length)?('Up next: '+(cleanDisplayTitle(s.queue[0])||'Song')):'';
   if(nu!==lastNextUp){lastNextUp=nu;var nEl=el('nextUp');nEl.textContent=nu;nEl.style.display=nu?'block':'none';}
   if(!s.song&&s.status==='idle'&&(currentKey||el('song').textContent||lines.length)){
     wantPlay=false;autoplayBlocked=false;audio.pause();

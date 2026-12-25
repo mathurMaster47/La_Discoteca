@@ -37,7 +37,7 @@ if not 1 <= PORT <= 65535:
     # PORT=0 binds a random ephemeral port while start.sh/Funnel wait on the
     # configured one; >65535 died later with a bare OverflowError.
     _fatal_env("PORT=%d" % PORT, "is not a usable port (1-65535)")
-VERSION = "1.6.6"
+VERSION = "1.6.7"
 STARTED_AT = time.time()
 PIN = os.environ.get("LA_DISCOTECA_PIN", "").strip()
 def _env_gb(name, default):
@@ -336,6 +336,7 @@ def deps():
     d["stemsplit"] = bool(os.environ.get("STEMSPLIT_API_KEY", "").strip())
     d["mvsep"] = bool(os.environ.get("MVSEP_API_KEY", "").strip())
     d["freeai"] = bool(os.environ.get("FREEAI_API_KEY", "").strip())
+    d["groq"] = bool(os.environ.get("GROQ_API_KEY", "").strip())
     d["cloud_only"] = _cloud_only()
     d["strip_provider"] = STATE.get("strip_provider", "auto")
     return d
@@ -1072,41 +1073,168 @@ def enrich_lyrics(lines, cancel_check=None):
 def whisper_lines(audio_path, cancel_check=None):
     """Transcribe in a child process with a hard timeout. In-process
     faster-whisper cannot be killed: a pathological file held LYRICS_LOCK
-    (and ~GB RAM) forever, starving every later song's lyrics."""
-    code = (
-        "import json,os,sys\n"
-        "path,model=sys.argv[1],os.environ.get('WHISPER_MODEL') or 'tiny'\n"
-        "out=[]\n"
-        "try:\n"
-        " from faster_whisper import WhisperModel\n"
-        " m=WhisperModel(model,device='cpu',compute_type='int8',cpu_threads=2)\n"
-        " segs,_=m.transcribe(path,beam_size=1)\n"
-        " for s in segs:\n"
-        "  t=(s.text or '').strip()\n"
-        "  if t: out.append({'time':float(s.start or 0),'text':t[:500]})\n"
-        "  if len(out)>=1000: break\n"
-        "except Exception:\n"
-        " try:\n"
-        "  import whisper\n"
-        "  r=whisper.load_model(model).transcribe(path)\n"
-        "  out=[{'time':float(s.get('start') or 0),'text':s['text'].strip()[:500]}"
-        " for s in (r.get('segments') or [])[:1000]"
-        " if isinstance(s,dict) and isinstance(s.get('text'),str) and s['text'].strip()]\n"
-        " except Exception: out=[]\n"
-        "print(json.dumps(out))\n")
+    (and ~GB RAM) forever, starving every later song's lyrics.
+    Audio is pre-decoded to raw 16k mono with ffmpeg and passed as a
+    numpy array: faster-whisper's own decode (PyAV) is broken on the
+    Chromebook (av.open metadata_errors TypeError, verified live
+    2026-12-25 -- it silently returned no lyrics for every song that
+    reached this fallback)."""
+    raw = Path(str(audio_path) + ".whisper.raw")
     try:
-        r = run([sys.executable, "-c", code, str(audio_path)],
+        enc = run(["ffmpeg", "-y", "-v", "error", "-i", str(audio_path),
+                   "-ac", "1", "-ar", "16000", "-f", "f32le", str(raw)],
+                  timeout=300, cancel_check=cancel_check)
+        if enc.returncode != 0 or not raw.is_file() or raw.stat().st_size < 32000:
+            log("whisper: ffmpeg decode failed rc=%s" % enc.returncode)
+            return []
+        code = (
+            "import json,os,sys\n"
+            "path,model=sys.argv[1],os.environ.get('WHISPER_MODEL') or 'tiny'\n"
+            "out=[]\n"
+            "try:\n"
+            " import numpy as np\n"
+            " audio=np.fromfile(path,dtype=np.float32)\n"
+            " from faster_whisper import WhisperModel\n"
+            " m=WhisperModel(model,device='cpu',compute_type='int8',cpu_threads=2)\n"
+            " segs,_=m.transcribe(audio,beam_size=1)\n"
+            " for s in segs:\n"
+            "  t=(s.text or '').strip()\n"
+            "  if t: out.append({'time':float(s.start or 0),'text':t[:500]})\n"
+            "  if len(out)>=1000: break\n"
+            "except Exception as e:\n"
+            " print('faster-whisper failed: %r' % (e,),file=sys.stderr)\n"
+            " try:\n"
+            "  import whisper\n"
+            "  r=whisper.load_model(model).transcribe(path)\n"
+            "  out=[{'time':float(s.get('start') or 0),'text':s['text'].strip()[:500]}"
+            " for s in (r.get('segments') or [])[:1000]"
+            " if isinstance(s,dict) and isinstance(s.get('text'),str) and s['text'].strip()]\n"
+            " except Exception as e2: print('whisper failed: %r' % (e2,),file=sys.stderr); out=[]\n"
+            "print(json.dumps(out))\n")
+        r = run([sys.executable, "-c", code, str(raw)],
                 timeout=WHISPER_TIMEOUT_S, max_output=4*1024*1024,
                 cancel_check=cancel_check)
         if r.returncode != 0:
-            log("whisper: child failed rc=%s" % r.returncode); return []
+            log("whisper: child failed rc=%s %s"
+                % (r.returncode, (r.stderr or "")[-300:])); return []
         data = json.loads((r.stdout or "[]").strip().splitlines()[-1])
-        return [{"time": _clamp_float(x.get("time"), 0, 86400, 0),
-                 "text": x["text"][:500]} for x in data[:1000]
-                if isinstance(x, dict) and isinstance(x.get("text"), str)
-                and x["text"].strip()]
+        lines = [{"time": _clamp_float(x.get("time"), 0, 86400, 0),
+                  "text": x["text"][:500]} for x in data[:1000]
+                 if isinstance(x, dict) and isinstance(x.get("text"), str)
+                 and x["text"].strip()]
+        if not lines and (r.stderr or "").strip():
+            log("whisper: no lines:", (r.stderr or "").strip()[-300:])
+        return lines
     except Exception as e:
         log("whisper: timed out/failed:", repr(e)); return []
+    finally:
+        try: raw.unlink(missing_ok=True)
+        except Exception: pass
+def _groq_key():
+    return os.environ.get("GROQ_API_KEY", "").strip()
+
+def groq_whisper_lines(audio_path, duration=0, title="", artist="",
+                       cancel_check=None):
+    """Groq Whisper (cloud) lyrics fallback: after LRCLIB + YouTube
+    captions, before local Whisper. Fast and no CPU/RAM contention with
+    stripping, so it runs even while a strip is in progress. Key ONLY
+    from GROQ_API_KEY in ~/.config/la-discoteca.env, never logged.
+    Any failure returns [] and local Whisper still gets its turn."""
+    key = _groq_key()
+    if not key:
+        return []
+    started = mono()
+    tmp = None
+    try:
+        src = Path(audio_path)
+        if not src.is_file():
+            return []
+        # Groq upload cap is 25MB on the free tier: compress big files
+        # to mono 64k MP3 first (plenty for transcription).
+        if src.stat().st_size > 24 * 1024 * 1024:
+            tmp = src.parent / "groq-tmp.mp3"
+            enc = run(["ffmpeg", "-y", "-v", "error", "-i", str(src),
+                       "-ac", "1", "-codec:a", "libmp3lame", "-b:a", "64k",
+                       str(tmp)], timeout=300, cancel_check=cancel_check)
+            if enc.returncode != 0 or not tmp.is_file() \
+                    or tmp.stat().st_size > 24 * 1024 * 1024:
+                log("groq whisper: file too large even compressed")
+                return []
+            src = tmp
+        model = (os.environ.get("GROQ_WHISPER_MODEL", "").strip()
+                 or "whisper-large-v3-turbo")
+        boundary = "----discoteca" + hashlib.sha256(os.urandom(16)).hexdigest()
+        def field(name, value):
+            return ("--%s\r\nContent-Disposition: form-data; name=\"%s\""
+                    "\r\n\r\n%s\r\n" % (boundary, name, value)).encode()
+        body = field("model", model)
+        body += field("response_format", "verbose_json")
+        body += field("timestamp_granularities[]", "segment")
+        body += field("temperature", "0")
+        prompt = (clean_title(title) + " " + clean_artist(artist)).strip()
+        if prompt:
+            body += field("prompt", prompt[:200])
+        body += ("--%s\r\nContent-Disposition: form-data; name=\"file\"; "
+                 "filename=\"%s\"\r\nContent-Type: audio/mpeg\r\n\r\n"
+                 % (boundary, src.name)).encode() + src.read_bytes()
+        body += ("\r\n--%s--\r\n" % boundary).encode()
+        result = {}
+        def _post():
+            req = urllib.request.Request(
+                "https://api.groq.com/openai/v1/audio/transcriptions",
+                data=body, method="POST",
+                headers={"Authorization": "Bearer " + key,
+                         "Content-Type": "multipart/form-data; boundary="
+                         + boundary, "User-Agent": "LaDiscoteca"})
+            try:
+                with urllib.request.urlopen(req, timeout=300) as r:
+                    result["info"] = json.loads(
+                        r.read(8 * 1024 * 1024).decode("utf-8", "replace")
+                        or "{}")
+            except urllib.error.HTTPError as e:
+                try:
+                    result["err"] = "HTTP %s %s" % (
+                        e.code, e.read(500).decode("utf-8", "replace"))
+                except Exception:
+                    result["err"] = "HTTP %s" % e.code
+            except Exception as e:
+                result["err"] = str(e)[:200]
+        th = threading.Thread(target=_post, daemon=True)
+        th.start()
+        while th.is_alive():
+            th.join(2)
+            if cancel_check and cancel_check():
+                log("groq whisper: cancelled")
+                return []
+            if mono() - started > 330:
+                log("groq whisper: timed out")
+                return []
+        if "info" not in result:
+            log("groq whisper failed:", str(result.get("err"))[:300])
+            return []
+        segs = result["info"].get("segments") or []
+        lines = []
+        for s in segs[:1000]:
+            if not isinstance(s, dict):
+                continue
+            text = str(s.get("text") or "").strip()
+            if not text:
+                continue
+            if isinstance(s.get("no_speech_prob"), (int, float)) \
+                    and s["no_speech_prob"] > 0.9:
+                continue
+            lines.append({"time": _clamp_float(s.get("start"), 0, 86400, 0),
+                          "text": text[:500]})
+        log("groq whisper: %d lines in %.0fs (model %s)"
+            % (len(lines), mono() - started, model))
+        return lines
+    except Exception as e:
+        log("groq whisper failed:", str(e)[:200])
+        return []
+    finally:
+        if tmp is not None:
+            try: tmp.unlink(missing_ok=True)
+            except Exception: pass
 def parse_vtt(path):
     """Block parser. The old line parser turned NOTE blocks, cue numbers and
     mm:ss timestamps into lyric lines, and dropped fractional seconds."""
@@ -1821,6 +1949,14 @@ def _valid_lyrics_data(raw, allow_none=False):
             return False
         lines = d.get("lines")
         if allow_none and lines == [] and d.get("source") == "none":
+            # Records written before the local-Whisper decode fix (and
+            # before a Groq key existed) say "none" for songs that do
+            # have lyrics: only trust records from the current builder,
+            # and only if Groq was tried when a key is configured.
+            if d.get("lyrics_v") != 2:
+                return False
+            if _groq_key() and not d.get("groq_tried"):
+                return False
             fetched = _clamp_float(d.get("fetched_at"), 0, 4102444800, 0)
             return 0 <= time.time() - fetched < LYRICS_NONE_TTL_S
         def _time_ok(v):
@@ -1934,6 +2070,14 @@ def _build_lyrics(folder, sid, title, artist, duration, original, local):
                     except Exception: lines = []
                     if lines: source = "youtube-transcript"; break
             transient = False
+            if not lines and _groq_key():
+                # Cloud Whisper: no CPU/RAM fight with stripping, so no
+                # deferral. Failure falls through to local Whisper.
+                lines = groq_whisper_lines(
+                    original, duration, title, artist,
+                    cancel_check=lambda: not _relevant())
+                if lines:
+                    source = "groq-whisper"
             if not lines and (STATE["deps"].get("faster_whisper") or STATE["deps"].get("whisper")):
                 dur = duration or probe_duration(original)
                 if not dur:
@@ -1978,7 +2122,8 @@ def _build_lyrics(folder, sid, title, artist, duration, original, local):
             if folder.is_dir() and (lines or not transient):
                 payload = _dumps(
                     {"source": source, "synced": any(l.get("time") is not None for l in lines),
-                     "lines": lines, "fetched_at": time.time()})
+                     "lines": lines, "fetched_at": time.time(),
+                     "lyrics_v": 2, "groq_tried": bool(_groq_key())})
                 if len(payload.encode("utf-8")) > 1900000:
                     # Oversize lyrics would 404 forever and rebuild every
                     # play: strip enrichment, then truncate lines.
@@ -1986,7 +2131,8 @@ def _build_lyrics(folder, sid, title, artist, duration, original, local):
                         l["transliteration"] = ""; l["translation"] = ""
                     payload = _dumps({"source": source, "synced": any(
                         l.get("time") is not None for l in lines),
-                        "lines": lines[:300], "fetched_at": time.time()})
+                        "lines": lines[:300], "fetched_at": time.time(),
+                        "lyrics_v": 2, "groq_tried": bool(_groq_key())})
                 atomic_write(lyrics_file, payload)
                 log("lyrics ready", sid, source, len(lines))
         except Exception as e:
@@ -2758,15 +2904,57 @@ def strip_vocals_stemsplit(folder, original, duration, cancel_check=None,
 
 
 # --- Free.ai cloud stripper (second FREE provider) ---------------------
-# 30,000 free tokens/day, ~3,000/song or ~1,000/min (free.ai, checked
-# 2026-12-25) = roughly 10 songs/day free. Mel-Band RoFormer + SCNet.
+# 30,000 free tokens/day, ~3,000/song (free.ai, checked 2026-12-25)
+# = roughly 10 songs/day free. Mel-Band RoFormer + SCNet.
 # Key ONLY from FREEAI_API_KEY in ~/.config/la-discoteca.env (free.ai
-# email signup, no card), never chat/logged. API shape per free.ai docs
-# pages: POST /v1/audio/separate/ mode=instrumental -> job_id to poll.
-# Response parsing is generic + shape-logged (untested without a key).
+# email signup, no card), never chat/logged.
+# Verified live 2026-12-25 (Perfect, 264s): POST /v1/audio/separate/
+# 404s; POST /v1/music/separate/ (mode=instrumental, model=demucs,
+# multipart file) separates SYNCHRONOUSLY (~82s) and returns
+# {job_id, stems:{vocals,drums,bass,other,no_vocals,instrumental},
+#  tokens, duration_s, share_token, share_url} where stem values are
+# RELATIVE paths, not absolute URLs -- resolve against api.free.ai
+# (free.ai host as download fallback). Poll paths kept only in case a
+# future response returns a job without stems.
 
 def _freeai_key():
     return os.environ.get("FREEAI_API_KEY", "").strip()
+
+def _freeai_candidates(info):
+    """Instrumental download URL candidates from a Free.ai payload,
+    best first. Stem values may be relative paths (verified live)."""
+    vals = []
+    def add(v):
+        if isinstance(v, str) and v.strip() and v.strip() not in vals:
+            vals.append(v.strip())
+    def scan(o):
+        if not isinstance(o, dict):
+            return
+        stems = o.get("stems")
+        if isinstance(stems, dict):
+            for k in ("instrumental", "no_vocals", "no-vocals", "other"):
+                add(stems.get(k))
+        for k in ("instrumental_url", "instrumental", "no_vocals_url",
+                  "audio_url", "download_url", "result_url", "url"):
+            add(o.get(k))
+        scan(o.get("data"))
+    scan(info)
+    if not vals:
+        u = _mvsep_find_instrum(info)
+        if u:
+            vals.append(u)
+    out = []
+    for v in vals:
+        if v.startswith("http://") or v.startswith("https://"):
+            cands = [v]
+        elif v.startswith("/"):
+            cands = ["https://api.free.ai" + v, "https://free.ai" + v]
+        else:
+            cands = ["https://api.free.ai/" + v, "https://free.ai/" + v]
+        for c in cands:
+            if c not in out:
+                out.append(c)
+    return out
 
 def strip_vocals_freeai(folder, original, duration, cancel_check=None,
                         progress=None):
@@ -2774,10 +2962,12 @@ def strip_vocals_freeai(folder, original, duration, cancel_check=None,
     if not key or ("freeai:" + str(folder)) in _API_FAILED:
         return False
     started = mono()
-    try:
+    def tick(pct):
         if progress:
-            try: progress(5)
+            try: progress(int(pct))
             except Exception: pass
+    try:
+        tick(5)
         boundary = "----discoteca" + hashlib.sha256(os.urandom(16)).hexdigest()
         data = Path(original).read_bytes()
         body = ("--%s\r\nContent-Disposition: form-data; name=\"mode\""
@@ -2790,41 +2980,63 @@ def strip_vocals_freeai(folder, original, duration, cancel_check=None,
         body += ("\r\n--%s--\r\n" % boundary).encode()
         info = None
         last_err = None
-        for path in ("/v1/audio/separate/", "/v1/music/separate/"):
-            req = urllib.request.Request(
-                "https://api.free.ai" + path, data=body, method="POST",
-                headers={"Authorization": "Bearer " + key,
-                         "Content-Type": "multipart/form-data; boundary="
-                         + boundary, "User-Agent": "LaDiscoteca"})
-            try:
-                with urllib.request.urlopen(req, timeout=120) as r:
-                    info = json.loads(r.read().decode("utf-8", "replace")
-                                      or "{}")
-                log("freeai: POST %s shape=%s" % (path, _mvsep_shape(info)),
-                    folder.name)
+        # Separation is synchronous: the POST itself can take ~0.3x the
+        # song length, so run it in a thread and tick real progress
+        # (and honour cancel) instead of freezing at 5%.
+        for path in ("/v1/music/separate/", "/v1/audio/separate/"):
+            result = {}
+            def _post(path=path, result=result):
+                req = urllib.request.Request(
+                    "https://api.free.ai" + path, data=body, method="POST",
+                    headers={"Authorization": "Bearer " + key,
+                             "Content-Type": "multipart/form-data; boundary="
+                             + boundary, "User-Agent": "LaDiscoteca"})
+                try:
+                    with urllib.request.urlopen(req, timeout=900) as r:
+                        result["info"] = json.loads(
+                            r.read().decode("utf-8", "replace") or "{}")
+                except Exception as e:
+                    result["err"] = e
+            th = threading.Thread(target=_post, daemon=True)
+            th.start()
+            est = max(30.0, (duration or 240) * 0.35)
+            while th.is_alive():
+                th.join(2)
+                if cancel_check and cancel_check():
+                    raise RuntimeError("cancelled")
+                tick(min(85, 5 + 80 * (mono() - started) / est))
+            if "info" in result:
+                info = result["info"]
+                log("freeai: POST %s %.0fs tokens=%s shape=%s"
+                    % (path, mono() - started,
+                       info.get("tokens") if isinstance(info, dict) else "?",
+                       _mvsep_shape(info)), folder.name)
                 break
-            except Exception as e:
-                last_err = e
-                log("freeai: POST %s failed: %s" % (path, str(e)[:160]),
-                    folder.name)
+            last_err = result.get("err")
+            log("freeai: POST %s failed: %s" % (path, str(last_err)[:160]),
+                folder.name)
+            # A 404 endpoint never created a job: try the next path.
+            # Anything else may have spent tokens: do not re-POST.
+            if not (isinstance(last_err, urllib.error.HTTPError)
+                    and last_err.code == 404):
+                break
         if info is None:
             raise RuntimeError("freeai create failed: %s" % last_err)
-        deadline = started + 600
-        url = _mvsep_find_instrum(info)
+        deadline = started + 900
+        cands = _freeai_candidates(info)
         job = None
         if isinstance(info, dict):
             job = info.get("job_id") or info.get("id") or (
                 (info.get("data") or {}).get("job_id")
                 if isinstance(info.get("data"), dict) else None)
-        while not url and job and mono() < deadline:
+        while not cands and job and mono() < deadline:
             if cancel_check and cancel_check():
                 raise RuntimeError("cancelled")
             time.sleep(3)
-            if progress:
-                try: progress(min(90, 10 + int((mono() - started) / 6)))
-                except Exception: pass
-            for path in ("/v1/audio/separate/%s/" % job,
+            tick(min(90, 85 + int((mono() - started) / 60)))
+            for path in ("/v1/audio/jobs/%s/" % job,
                          "/v1/music/separate/%s/" % job,
+                         "/v1/audio/separate/%s/" % job,
                          "/v1/jobs/%s/" % job):
                 req = urllib.request.Request(
                     "https://api.free.ai" + path,
@@ -2839,46 +3051,52 @@ def strip_vocals_freeai(folder, original, duration, cancel_check=None,
                     info = None
             if info is None:
                 continue
-            log("freeai: job=%s status=%s shape=%s"
-                % (job, _mvsep_status(info) or "?", _mvsep_shape(info)),
+            log("freeai: job status=%s shape=%s"
+                % (_mvsep_status(info) or "?", _mvsep_shape(info)),
                 folder.name)
-            url = _mvsep_find_instrum(info)
-            if not url and isinstance(info, dict):
-                for k in ("instrumental_url", "audio_url", "url",
-                          "download_url", "result_url"):
-                    v = info.get(k) or ((info.get("data") or {}).get(k)
-                                        if isinstance(info.get("data"),
-                                                      dict) else None)
-                    if isinstance(v, str) and v.startswith("http"):
-                        url = v; break
+            cands = _freeai_candidates(info)
             if _mvsep_status(info) in ("failed", "error"):
                 raise RuntimeError("freeai job failed")
-        if not url:
+        if not cands:
             raise RuntimeError("freeai: no instrumental URL (shape logged)")
+        tick(90)
         raw = folder / "freeai.raw"
-        req = urllib.request.Request(url,
-                                     headers={"User-Agent": "LaDiscoteca"})
-        with urllib.request.urlopen(req, timeout=120) as r, \
-                open(raw, "wb") as f:
-            shutil.copyfileobj(r, f, 1024 * 256)
         tmp = folder / "instrumental.tmp.mp3"
-        enc = run(["ffmpeg", "-y", "-v", "error", "-i", str(raw),
-                   "-codec:a", "libmp3lame", "-b:a", "192k", str(tmp)],
-                  timeout=180, cancel_check=cancel_check)
+        last_err = None
+        for url in cands:
+            try:
+                req = urllib.request.Request(
+                    url, headers={"Authorization": "Bearer " + key,
+                                  "User-Agent": "LaDiscoteca"})
+                with urllib.request.urlopen(req, timeout=180) as r, \
+                        open(raw, "wb") as f:
+                    shutil.copyfileobj(r, f, 1024 * 256)
+                if raw.stat().st_size < 10000:
+                    raise RuntimeError("freeai download too small")
+                enc = run(["ffmpeg", "-y", "-v", "error", "-i", str(raw),
+                           "-codec:a", "libmp3lame", "-b:a", "192k",
+                           str(tmp)],
+                          timeout=180, cancel_check=cancel_check)
+                if enc.returncode != 0 or not valid_audio(tmp) or (
+                        duration and ffprobe_available()
+                        and not duration_close(probed_duration_cached(tmp),
+                                               duration)):
+                    raise RuntimeError("freeai download invalid")
+                break
+            except Exception as e:
+                last_err = e
+                log("freeai: download candidate failed: %s"
+                    % str(e)[:160], folder.name)
+                tmp.unlink(missing_ok=True)
+        else:
+            raw.unlink(missing_ok=True)
+            raise RuntimeError("freeai download failed: %s" % last_err)
         raw.unlink(missing_ok=True)
-        if enc.returncode != 0 or not valid_audio(tmp) or (
-                duration and ffprobe_available()
-                and not duration_close(probed_duration_cached(tmp),
-                                       duration)):
-            tmp.unlink(missing_ok=True)
-            raise RuntimeError("freeai download invalid")
         tmp.replace(folder / "instrumental.mp3")
         _write_strip_stamp(folder)
         (folder / "instrumental.failed.json").unlink(missing_ok=True)
         log("freeai strip done in %.0fs" % (mono() - started), folder.name)
-        if progress:
-            try: progress(100)
-            except Exception: pass
+        tick(100)
         return True
     except Exception as e:
         log("freeai strip failed:", str(e)[:200])
