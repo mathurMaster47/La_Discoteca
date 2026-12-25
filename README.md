@@ -335,6 +335,7 @@ volume and the karaoke toggle also persist on the controller device.
   Hangul); cached lyrics filled on serve; Pronunciation toggle in
   controller (persisted, POST /transliteration). Start command on
   Chromebook: ladiscoteca
+  v1.6.6: no translation line -- original + transliteration only.
   Local KARA progressive (only if cloud-only opted out): UVR_MDXNET_3_9662 (all-vocals)
   measured 73s per 20s Sapphire clip on N100 (3.7x realtime, centre RMS
   0.225 vs KARA 0.246 vs orig 0.307) -- cleaner but too slow; available

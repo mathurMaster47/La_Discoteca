@@ -37,7 +37,7 @@ if not 1 <= PORT <= 65535:
     # PORT=0 binds a random ephemeral port while start.sh/Funnel wait on the
     # configured one; >65535 died later with a bare OverflowError.
     _fatal_env("PORT=%d" % PORT, "is not a usable port (1-65535)")
-VERSION = "1.6.5"
+VERSION = "1.6.6"
 STARTED_AT = time.time()
 PIN = os.environ.get("LA_DISCOTECA_PIN", "").strip()
 def _env_gb(name, default):
@@ -1062,11 +1062,11 @@ def fetch_lrclib(title, artist="", duration=0, cancel_check=None):
 
 def enrich_lyrics(lines, cancel_check=None):
     texts = [l["text"] for l in lines]
-    translit = [transliterate(t) for t in texts]
-    translated = translate_lines(texts, cancel_check=cancel_check)
-    for l, tr, tl in zip(lines, translit, translated):
+    # User: original + transliteration only, no translation line.
+    for l in lines:
+        tr = transliterate(l["text"])
         l["transliteration"] = tr[:500] if isinstance(tr, str) else ""
-        l["translation"] = tl[:500] if isinstance(tl, str) else ""
+        l["translation"] = ""
     return lines
 
 def whisper_lines(audio_path, cancel_check=None):
@@ -4345,6 +4345,8 @@ class Handler(BaseHTTPRequestHandler):
                 _lyr = json.loads(body.decode("utf-8"))
                 _changed = False
                 for _l in _lyr.get("lines") or []:
+                    if isinstance(_l, dict) and _l.get("translation"):
+                        _l["translation"] = ""; _changed = True
                     if isinstance(_l, dict) and not STATE.get("show_transliteration", True) \
                             and _l.get("transliteration"):
                         _l["transliteration"] = ""; _changed = True
