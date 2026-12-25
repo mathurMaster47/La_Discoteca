@@ -16,7 +16,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let env_usize = |k: &str, d: usize| std::env::var(k).ok()
         .and_then(|v| v.parse::<usize>().ok()).filter(|&v| v > 0).unwrap_or(d);
     let threads = env_usize("DISCOTECA_STRIP_THREADS", 4).min(16);
-    let max_gap = env_usize("DISCOTECA_STRIP_STEP", 232).clamp(64, DIM_T);
+    let max_gap = env_usize("DISCOTECA_STRIP_STEP", 248).clamp(64, DIM_T);
     let compensate: f32 = std::env::var("DISCOTECA_STRIP_COMPENSATE").ok()
         .and_then(|v| v.parse().ok()).filter(|v: &f32| *v > 0.5 && *v < 1.5).unwrap_or(1.05);
     let mut raw = Vec::new();
@@ -87,7 +87,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut weight = vec![0f32; frames];
     // Evenly spaced starts: no near-duplicate tail chunk, overlap spread
-    // evenly. max_gap 232 = min 24-frame overlap (was fixed 224 + tail).
+    // evenly. max_gap 248 = min 8-frame overlap; A/B on Chromebook
+    // (88s clip) showed output indistinguishable from 232 (-44dB diff,
+    // no seam concentration) with ~5% fewer chunks; 256 showed seams.
     let starts: Vec<usize> = if frames <= DIM_T {
         vec![0]
     } else {
@@ -182,7 +184,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     // Peak-scale instead of hard clipping drum transients.
-    let gain = if peak > 0.99 { 0.99 / peak } else { 1.0 };
+    let no_peak = std::env::var("DISCOTECA_STRIP_NO_PEAK").map(|v| v == "1").unwrap_or(false);
+    let gain = if peak > 0.99 && !no_peak { 0.99 / peak } else { 1.0 };
     // Stream out in 64KB blocks, not a second full-size byte buffer.
     let mut stdout = std::io::BufWriter::new(std::io::stdout());
     let mut bytes = Vec::with_capacity(65536);

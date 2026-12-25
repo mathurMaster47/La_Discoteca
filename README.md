@@ -1,4 +1,4 @@
-# 🪩 La Discoteca v1.4.5
+# 🪩 La Discoteca v1.4.7
 
 Karaoke: **TV = display + speaker**, **tablet/phone/laptop = controller**,
 **Chromebook (or Raspberry Pi 5 4GB) = server** that does the processing.
@@ -293,12 +293,28 @@ volume and the karaoke toggle also persist on the controller device.
   Benchmarked on the N100 Chromebook, 20s clip: Rust MDX 20.5s, Python MDX
   34s, Demucs 168s, MDX Inst_HQ_3 156s. Centre-cancel (K12 trick) was
   removed: vocals not stripped well enough. v1.4.3: evenly-spaced chunks
-  (step 232, no duplicate tail chunk), ORT Level3, peak-scale not hard-clip,
+  (step 248 since v1.4.6 A/B: ~5% fewer chunks, output
+  indistinguishable from 232 on the Chromebook test clip; 256 rejected
+  for seam artefacts), ORT Level3, peak-scale not hard-clip,
   sub-bass bins protected, Rust->Python->Demucs fallback on any failure,
   MDX works without Demucs installed, cached instrumentals stamped so
   stripper fixes re-strip old cache. Tune with DISCOTECA_STRIP_THREADS /
-  DISCOTECA_STRIP_STEP / DISCOTECA_STRIP_COMPENSATE. Original plays while stripping,
-  karaoke swaps in place when ready. Non-karaoke plays original audio.
+  DISCOTECA_STRIP_STEP / DISCOTECA_STRIP_COMPENSATE. v1.4.6 progressive
+  strip: MDX strips in 45s segments (4s context, trimmed), each segment
+  publishes an immutable full-duration splice (stripped prefix + original
+  tail, `?mode=prog&seg=N`), and playback starts once the stripped
+  frontier is far enough ahead to stay ahead (threshold from measured
+  strip rate; slower-than-realtime Python path starts later). Later
+  splices swap in near the frontier; final instrumental swaps with a
+  distinct URL. v1.4.7: Resume/Pause override during the hold now
+  swaps to the first prog splice once its frontier is ahead of the
+  playhead (before, splices were built but never loaded and vocals
+  played until the final swap); a strip that dies with an unloaded
+  splice loads it; first-segment trim/splice failure falls back to a
+  whole-song strip. Whisper fallback defers while any strip is running
+  (LRCLIB/transcript stay immediate) and retries in the background, so
+  it no longer contends CPU/RAM with stripping or holds playback.
+  Non-karaoke plays original audio.
   Training our own model: feasible later (small U-Net spectrogram mask,
   MUSDB18 + Demucs-distilled targets, ONNX export), but days of training
   for likely worse quality than MDX — not worth it vs Rust inference now.
@@ -332,7 +348,7 @@ private-network preflights.
 - YouTube extraction is via yt-dlp for personal use; YouTube may
   block/throttle, Premium does not provide a download API. Home IPs work far
   better than cloud IPs.
-- Processing time: Rust MDX ≈ 1× song length first play; deleted after done (favourites kept).
+- Processing time: progressive start after the first segments (full strip ≈ 1× song length Rust, slower Python); deleted after done (favourites kept).
 - Lyrics quality depends on LRCLIB coverage; Whisper/transcript fallback is
   approximate. Translation uses a free rate-limited endpoint.
 - TV UI targets Chromium 68 (webOS 5): no optional chaining/nullish

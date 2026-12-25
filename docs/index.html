@@ -674,7 +674,7 @@ function checkHealth(){
 }
 /* ---------- playback ---------- */
 var audio=el('audio');
-var lines=[],synced=false,currentKey=null,currentId=null,currentInstance=null,lastSeq=-1,endedKey=null;
+var lines=[],synced=false,currentKey=null,currentId=null,currentInstance=null,lastSeq=-1,endedKey=null,currentDuration=0;
 var manualOffset=0,lastIdx=-2,lyricsToken=0,wantPlay=false,pendingSeek=null,lineNodes=[];
 var seqInitialized=false;
 var lyricsOffset=0,offsetBusy=false; /* seconds; + = lyrics earlier */
@@ -791,6 +791,7 @@ function loadSong(song,autoplay,startPos,preserve){
     return;
   }
   currentId=song.id;currentInstance=(typeof song.instance==='number')?song.instance:null;
+  if(typeof song.duration==='number'&&song.duration>0)currentDuration=song.duration;
   currentKey=song.id+'|'+(song.instance||'')+'|'+song.audio_url;endedKey=null;if(!preserve)manualOffset=0;pendingSeek=preserve?(audio.currentTime||startPos||null):((typeof startPos==='number'&&startPos>0.75)?startPos:null);audioRetryDone=false;
   audioErrorFor='';
   el('song').textContent=(song.title||'')+(song.artist?' — '+song.artist:'');
@@ -827,8 +828,8 @@ function loadSong(song,autoplay,startPos,preserve){
     },function(err){
       if(token!==lyricsToken||err.kind==='pin')return;
       /* Lyrics build in background now: 404 usually means "not ready yet".
-         Retry for ~3 minutes; playback is never blocked. */
-      if(err.status===404&&++lyricsTries<=18){setTimeout(fetchLyrics,10000);return;}
+         Retry for ~6 minutes (Whisper may be deferred behind stripping); playback is never blocked. */
+      if(err.status===404&&++lyricsTries<=36){setTimeout(fetchLyrics,10000);return;}
       lines=[];renderLyrics();
       setLocalStatus('No lyrics for this song — the music still plays.','info',6000);
     });
@@ -1042,7 +1043,7 @@ var lastFrac=-1;
 setInterval(function(){
   if(document.hidden)return;
   updateLyrics(false);
-  var d=audio.duration;
+  var d=(currentDuration>0)?currentDuration:audio.duration;
   var frac=(d&&isFinite(d)&&d>0)?Math.min(1,Math.max(0,audio.currentTime/d)):0;
   if(Math.abs(frac-lastFrac)>0.0005){lastFrac=frac;
     el('progress').style.webkitTransform='scaleX('+frac+')';

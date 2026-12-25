@@ -37,7 +37,7 @@ if not 1 <= PORT <= 65535:
     # PORT=0 binds a random ephemeral port while start.sh/Funnel wait on the
     # configured one; >65535 died later with a bare OverflowError.
     _fatal_env("PORT=%d" % PORT, "is not a usable port (1-65535)")
-VERSION = "1.4.5"
+VERSION = "1.4.7"
 STARTED_AT = time.time()
 PIN = os.environ.get("LA_DISCOTECA_PIN", "").strip()
 def _env_gb(name, default):
@@ -89,6 +89,15 @@ LYRICS_WAIT_S = 180          # hold playback for lyrics at most this long
 STRIP_WAIT_MAX_S = 1200
 MDX_MIN_FREE_MB = 350        # MDX may attempt with little free RAM (see below)
 DEMUCS_MIN_FREE_MB = 1200    # PyTorch/Demucs needs far more headroom
+# Progressive strip: MDX strips in segments; each segment publishes an
+# immutable full-duration splice (stripped prefix + original tail) and
+# playback starts once the stripped frontier is far enough ahead to
+# stay ahead (threshold from measured strip rate), instead of waiting
+# ~1x song length for the whole strip. Segment length trades start
+# latency against per-segment model reload + boundary joins.
+PROGRESSIVE_MIN_S = 45       # shorter songs strip whole, no segment joins
+PROGRESSIVE_SEG_S = 45
+PROGRESSIVE_CTX_S = 4        # context each side, trimmed after stripping
 UPLOAD_MAX_BYTES = 200 * 1024 * 1024
 INBOX_MAX_BYTES = _env_gb("LA_DISCOTECA_INBOX_GB", "2")
 UPLOAD_DISK_RESERVE_BYTES = 200 * 1024 * 1024  # keep this much free after an upload
@@ -364,6 +373,12 @@ def apply_seek(pos):
             return False
         dur = _clamp_duration((STATE["song"] or {}).get("duration"))
         STATE["position"] = max(0.0, min(_clamp_float(pos, 0, 86400, 0), dur or 86400))
+        song = STATE["song"]
+        ready_until = _clamp_duration(song.get("partial_ready_until"))
+        if ready_until and song.get("id") in _STRIPPING \
+                and STATE["position"] > ready_until:
+            STATE["message"] = ("That part is not stripped yet — vocals "
+                                "until stripping catches up.")
         STATE["position_at"] = mono()
         STATE["_pos_frozen"] = _tv_stale()
         set_command("seek", STATE["position"])
@@ -460,9 +475,17 @@ def _update_wait_locked(now=None):
             # "not inflight" cannot mean "thread not started yet".
             STATE["waiting_lyrics"] = False
     if STATE.get("waiting_strip"):
+        # Progressive strip: a partial instrumental covering well past
+        # the held position is enough to start; the rest strips ahead
+        # of playback and swaps in. Full-strip completion (sid leaving
+        # _STRIPPING) also releases, as before.
+        # Published prog (full-duration splice) already loaded by
+        # _publish_partial: strip hold is satisfied.
+        partial_ready = bool(_clamp_duration(song.get("partial_until"))) \
+            and "mode=prog" in (song.get("audio_url") or "")
         strip_timed_out = (now >= STATE.get("_strip_wait_deadline", 0)
-                           and sid in _STRIPPING)
-        if now >= STATE.get("_strip_wait_deadline", 0) \
+                           and sid in _STRIPPING and not partial_ready)
+        if partial_ready or now >= STATE.get("_strip_wait_deadline", 0) \
                 or sid not in _STRIPPING:
             # Strip thread removes _STRIPPING only after swapping to
             # karaoke (success) or setting the failure message, so
@@ -505,10 +528,29 @@ def _update_wait_locked(now=None):
         # Instrumental landed during the hold but no swap-load was sent
         # for this instance (replay while a previous strip was running):
         # TV buffered the original fallback, so reload karaoke explicitly.
-        if was_strip_wait and "start_pos" not in song \
-                and _instrumental_current(DATA / sid):
+        loaded_until = _clamp_duration(song.get("partial_until"))
+        ready_until = _clamp_duration(song.get("partial_ready_until"))
+        ready_seg = song.get("partial_ready_seg")
+        if was_strip_wait and _instrumental_current(DATA / sid) \
+                and "mode=karaoke&" not in (song.get("audio_url") or ""):
             song = dict(song); song["karaoke"] = True
-            song["audio_url"] = "/audio/" + sid + "?mode=karaoke&v=%d" % song["instance"]
+            song.pop("partial_until", None); song.pop("partial_ready_until", None)
+            song["audio_url"] = "/audio/" + sid + "?mode=karaoke&v=%d-final" % song["instance"]
+            song["start_pos"] = round(STATE["position"], 2)
+            STATE["song"] = song
+            set_command("load", song)
+        elif was_strip_wait and isinstance(ready_seg, int) \
+                and ready_until > loaded_until \
+                and ready_until >= _clamp_duration(song.get("strip_threshold")):
+            # Partial landed during the hold but publish did not load it
+            # (e.g. lyrics were the last hold to clear): load it now
+            # instead of resuming the original/ended partial.
+            song = dict(song); song["karaoke"] = True
+            song["partial_until"] = ready_until
+            song["partial_seg"] = ready_seg
+            song["audio_url"] = ("/audio/" + sid
+                                 + "?mode=prog&seg=%d&v=%d"
+                                 % (ready_seg, song["instance"]))
             song["start_pos"] = round(STATE["position"], 2)
             STATE["song"] = song
             set_command("load", song)
@@ -819,7 +861,7 @@ def whisper_lines(audio_path, cancel_check=None):
         "out=[]\n"
         "try:\n"
         " from faster_whisper import WhisperModel\n"
-        " m=WhisperModel(model,device='cpu',compute_type='int8')\n"
+        " m=WhisperModel(model,device='cpu',compute_type='int8',cpu_threads=2)\n"
         " segs,_=m.transcribe(path,beam_size=1)\n"
         " for s in segs:\n"
         "  t=(s.text or '').strip()\n"
@@ -1081,7 +1123,7 @@ def terminate_active_procs(sig=signal.SIGTERM):
             _kill_group(proc, sig)
     return len(procs)
 
-def run(cmd, timeout=1800, cancel_check=None, max_output=512 * 1024):
+def run(cmd, timeout=1800, cancel_check=None, max_output=512 * 1024, env_extra=None):
     """subprocess with timeout + cooperative cancellation. Without this,
     pressing Next / Play during a download or Demucs left the old job holding
     JOB_LOCK for up to 30 minutes while the new song waited behind it.
@@ -1101,6 +1143,8 @@ def run(cmd, timeout=1800, cancel_check=None, max_output=512 * 1024):
         child_env = {k: v for k, v in os.environ.items()
                      if k not in ("LA_DISCOTECA_PIN",)
                      and not re.search(r'(?i)(secret|token|password|passwd|api[_-]?key|access[_-]?key|credential|private[_-]?key|cookie|bearer)', k)}
+        if env_extra:
+            child_env.update(env_extra)
         proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 start_new_session=True, env=child_env)
@@ -1313,6 +1357,7 @@ def _keep_ids(extra=()):
         if STATE.get("_processing_key"):
             keep.add(STATE["_processing_key"])
         keep |= set(_lyrics_inflight)  # never evict a folder Whisper is reading
+        keep |= set(_STRIPPING)  # never evict a folder being stripped
         keep |= {k for k in _PREFETCHING if safe_sid(k)}  # prefetch in flight
     for _lf in _locals:  # hashing up to 200MB must not hold LOCK
         _p = DATA / "inbox" / Path(_lf).name
@@ -1391,7 +1436,11 @@ def _cleanup_cache(keep_ids=(), startup=False):
                         elif (child.is_file() or child.is_symlink()) and (
                                 child.name.endswith((".tmp", ".part", ".ytdl"))
                                 or ".part-" in child.name
-                                or child.name in ("mdx_in.raw", "mdx_out.raw")):
+                                or child.name in ("mdx_in.raw", "mdx_out.raw",
+                                                  "seg_in.wav", "seg_raw.mp3",
+                                                  "seg_tail.mp3")
+                                or re.fullmatch(r"instrumental\.(seg|prog)\d+\.mp3(\.ok)?",
+                                                child.name)):
                             child.unlink(missing_ok=True)
                     except Exception:
                         pass
@@ -1604,6 +1653,33 @@ def _queue_lyrics(folder, sid, title, artist, duration, original, local):
         return False
     return True
 
+def _schedule_lyrics_retry(folder, sid, title, artist, duration, original,
+                           local, deadline=None):
+    """Whisper deferred (strip running / low RAM): retry in the
+    background once contention clears, instead of only on next play.
+    Bounded (15 min) and relevance-checked so a skipped song's retry
+    cannot resurrect Whisper for a song nobody is listening to."""
+    deadline = deadline or (mono() + 900)
+    def _retry():
+        if mono() > deadline or _shutting_down.is_set():
+            return
+        with LOCK:
+            relevant = (sid == (STATE.get("song") or {}).get("id")
+                        or sid == STATE.get("_processing_key")
+                        or any(sid == yt_id(q.get("url") or "")
+                               for q in STATE["queue"]))
+            busy = sid in _lyrics_inflight or bool(_STRIPPING)
+        if not relevant:
+            return
+        if valid_lyrics_file(folder / "lyrics.json", allow_none=True):
+            return
+        if busy:
+            _schedule_lyrics_retry(folder, sid, title, artist, duration,
+                                   original, local, deadline)
+            return
+        _queue_lyrics(folder, sid, title, artist, duration, original, local)
+    _start_thread(_retry, delay=20)
+
 def _build_lyrics(folder, sid, title, artist, duration, original, local):
     with LYRICS_LOCK:
         # Skipped songs queued behind the lock must not starve the song
@@ -1650,12 +1726,27 @@ def _build_lyrics(folder, sid, title, artist, duration, original, local):
                     log("lyrics: skipping Whisper, unknown duration for", sid)
                 elif dur > WHISPER_MAX_S:
                     log("lyrics: skipping Whisper for %.0fs song %s" % (dur, sid))
-                elif free_ram_mb() < 1000:
-                    # Demucs may be running for the next song (separate lock):
-                    # loading Whisper alongside it is how a 4GB Pi OOMs.
-                    # Transient: write no none record, retry on next play.
-                    log("lyrics: deferring Whisper, low RAM for", sid)
+                elif _STRIPPING or free_ram_mb() < 1000:
+                    # Whisper vs stripper contention: both are CPU+RAM
+                    # heavy on the N100/Pi, and running them together
+                    # slowed the strip (the thing playback is waiting
+                    # for) and risked OOM. LRCLIB/VTT above are cheap
+                    # and already tried; only the Whisper fallback
+                    # defers. Transient: no none record, background
+                    # retry once stripping finishes. The lyrics hold
+                    # releases on builder exit, so progressive playback
+                    # is not held hostage to a deferred Whisper.
+                    log("lyrics: deferring Whisper (%s) for %s"
+                        % ("strip running" if _STRIPPING else "low RAM", sid))
                     transient = True
+                    with LOCK:
+                        if sid == (STATE.get("song") or {}).get("id") \
+                                and STATE.get("waiting_lyrics"):
+                            STATE["_wait_release_message"] = (
+                                "Lyrics still building — playing without "
+                                "them for now.")
+                    _schedule_lyrics_retry(folder, sid, title, artist,
+                                           duration, original, local)
                 else:
                     lines, source = whisper_lines(original, cancel_check=lambda: not _relevant()), "whisper"
                     if not lines:
@@ -1795,7 +1886,7 @@ def _strip_stamp():
     except OSError:
         sig = None
     return {"v": STRIP_STAMP_VERSION, "model": sig,
-            "step": os.environ.get("DISCOTECA_STRIP_STEP", "232"),
+            "step": os.environ.get("DISCOTECA_STRIP_STEP", "248"),
             "compensate": os.environ.get("DISCOTECA_STRIP_COMPENSATE", "1.05")}
 
 def _write_strip_stamp(folder):
@@ -1815,14 +1906,17 @@ def _instrumental_current(folder):
 def _mdx_available():
     return _mdx_model() is not None and bool(shutil.which("ffmpeg"))
 
-def strip_vocals_mdx(folder, original, duration, cancel_check=None, progress=None):
+def strip_vocals_mdx(folder, original, duration, cancel_check=None, progress=None,
+                     out_name="instrumental.mp3", write_stamp=True, no_peak=False):
     """Rust MDX-Net KARA stripper (~realtime on N100, benchmarked 20.5s/20s
-    vs Demucs 168s/20s). Falls back to Python ONNX, then Demucs."""
+    vs Demucs 168s/20s). Falls back to Python ONNX, then Demucs.
+    out_name/write_stamp: progressive segment strips write segment files
+    that must not be stamped as the full instrumental."""
     model = _mdx_model()
     # Whole-song spectrogram buffers: >15min risks OOM on 4-8GB machines.
     if not model or not shutil.which("ffmpeg") or (duration or 0) > 900:
         return False
-    target = folder / "instrumental.mp3"
+    target = folder / out_name
     tmp = folder / "instrumental.tmp.mp3"
     rust = shutil.which("discoteca-strip") or str(Path.home() / ".apps/discoteca-strip")
     # MDX is ~realtime; a hung stripper must not hold STRIP_LOCK for the
@@ -1860,7 +1954,8 @@ def strip_vocals_mdx(folder, original, duration, cancel_check=None, progress=Non
                     r = run(["sh","-c", "%s %s < %s > %s" % (
                                 shlex.quote(rust), shlex.quote(str(model)),
                                 shlex.quote(str(raw_in)), shlex.quote(str(raw_out)))],
-                            timeout=mdx_timeout, cancel_check=cancel_check)
+                            timeout=mdx_timeout, cancel_check=cancel_check,
+                            env_extra={"DISCOTECA_STRIP_NO_PEAK": "1"} if no_peak else None)
                 if r.returncode == 0:
                     r = run(["ffmpeg","-y","-v","error","-f","f32le","-ac","2","-ar","44100",
                              "-i",str(raw_out),"-codec:a","libmp3lame","-b:a","192k",str(tmp)],
@@ -1874,14 +1969,16 @@ def strip_vocals_mdx(folder, original, duration, cancel_check=None, progress=Non
             # Rust missing/broken must not mean Demucs-or-nothing.
             r = run([sys.executable, str(ROOT/"mdx_strip.py"), str(original),
                      str(model), str(tmp)], timeout=mdx_timeout,
-                    cancel_check=cancel_check)
+                    cancel_check=cancel_check,
+                    env_extra={"DISCOTECA_STRIP_NO_PEAK": "1"} if no_peak else None)
     finally:
         stop_evt.set()
     if r is not None and r.returncode == 0 and valid_audio(tmp) and (not duration or not ffprobe_available()
             or duration_close(probed_duration_cached(tmp), duration)):
         tmp.replace(target); Path(str(tmp)+".ok").unlink(missing_ok=True)
-        _write_strip_stamp(folder)
-        (folder/"instrumental.failed.json").unlink(missing_ok=True)
+        if write_stamp:
+            _write_strip_stamp(folder)
+            (folder/"instrumental.failed.json").unlink(missing_ok=True)
         if progress:
             try: progress(100)
             except Exception: pass
@@ -1889,6 +1986,285 @@ def strip_vocals_mdx(folder, original, duration, cancel_check=None, progress=Non
     tmp.unlink(missing_ok=True)
     log("mdx strip failed, falling back to Demucs:", ((r.stderr or "")[-200:] if r else "cancelled"))
     return False
+
+def _publish_partial(sid, instance, ready_until, seg, threshold):
+    """A stripped segment landed and an immutable full-duration prog
+    file (stripped prefix + original tail) was built for it. Record the
+    frontier; load the prog file only when playback is held waiting for
+    the progressive start (frontier past threshold, so a slower-than-
+    realtime stripper stays ahead of playback) or the loaded prog's
+    stripped boundary is near. Loading every segment would hiccup the
+    TV for no benefit while playback is inside the stripped prefix."""
+    with LOCK:
+        song = STATE.get("song") or {}
+        if song.get("id") != sid or song.get("instance") != instance \
+                or STATE["status"] not in ("playing", "paused"):
+            return
+        pos = now_pos() if STATE["playing"] else STATE["position"]
+        loaded_until = _clamp_duration(song.get("partial_until"))
+        song = dict(song)
+        song["partial_ready_until"] = round(ready_until, 2)
+        song["partial_ready_seg"] = seg
+        song["strip_threshold"] = round(threshold, 2)
+        want_start = bool(STATE.get("waiting_strip")) \
+            and ready_until >= threshold and seg is not None
+        near_boundary = bool(loaded_until) and pos >= loaded_until - 12
+        underrun = bool(loaded_until) and pos >= loaded_until
+        # First swap from the original when the hold is NOT in force:
+        # user Resume/Pause override (or strip-wait timeout) during the
+        # hold used to leave every prog splice built-but-never-loaded,
+        # so vocals played until the final instrumental landed -- and
+        # _should_splice rebuilt a whole-song splice every segment for
+        # nothing. Not while waiting_strip: loading a prog sets
+        # partial_until, which the waiter treats as strip-ready and
+        # would release the hold before the threshold. Frontier must
+        # be ahead of the playhead, else the swap buys nothing yet.
+        first_swap = not loaded_until and not STATE.get("waiting_strip") \
+            and seg is not None and ready_until > pos
+        if seg is not None and (want_start or near_boundary or underrun
+                                or first_swap) \
+                and ready_until > loaded_until:
+            song["karaoke"] = True
+            song["partial_until"] = round(ready_until, 2)
+            song["partial_seg"] = seg
+            # Distinct URL per prog: TV dedupes loads by audio_url, so
+            # reusing the pending-strip URL would keep the original.
+            song["audio_url"] = ("/audio/" + sid
+                                 + "?mode=prog&seg=%d&v=%d" % (seg, instance))
+            song["start_pos"] = round(pos, 2)
+            STATE["song"] = song
+            STATE["position"] = pos; STATE["position_at"] = mono()
+            set_command("load", song)
+        else:
+            STATE["song"] = song
+        if want_start and STATE.get("waiting_strip"):
+            STATE["waiting_strip"] = False
+            STATE["_strip_wait_deadline"] = 0.0
+            if not STATE.get("waiting_lyrics"):
+                STATE["_wait_instance"] = None
+                if STATE["status"] == "paused":
+                    STATE["status"] = "playing"; STATE["playing"] = True
+                    STATE["position_at"] = mono()
+                    STATE["_pos_frozen"] = _tv_stale()
+                    STATE["_song_started_mono"] = mono()
+                    if (STATE.get("message") or "").startswith(
+                            ("Waiting", "Stripping")):
+                        STATE["message"] = STATE.get(
+                            "_wait_release_message") or ""
+                    STATE["_wait_release_message"] = ""
+            else:
+                STATE["message"] = _wait_message_locked()
+        log("karaoke frontier %.0fs (threshold %.0fs)" % (ready_until, threshold), sid)
+
+def _concat_mp3(parts, target, cancel_check=None):
+    """Concat mp3 segments with re-encode. Stream copy produced a prog
+    file whose duration metadata summed segment headers (214s for a
+    199s song on the Chromebook), breaking TV duration/ended; decode+
+    encode is ~2s and sample-accurate enough at segment joins."""
+    lst = target.with_name(target.name + ".list.txt")
+    try:
+        lst.write_text("".join("file '%s'\n" % str(p).replace("'", "'\\''")
+                               for p in parts), encoding="utf-8")
+        tmp = target.with_name(target.name + ".tmp.mp3")
+        r = run(["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0",
+                 "-i", str(lst), "-codec:a", "libmp3lame", "-b:a", "192k",
+                 str(tmp)],
+                timeout=180, cancel_check=cancel_check)
+        if r.returncode == 0 and valid_audio(tmp):
+            tmp.replace(target)
+            Path(str(tmp) + ".ok").unlink(missing_ok=True)
+            return True
+        tmp.unlink(missing_ok=True)
+        return False
+    finally:
+        lst.unlink(missing_ok=True)
+
+
+def _should_splice(sid, instance, ready_until, threshold):
+    """Building a prog splice re-encodes the whole song (~seconds), so
+    only build one when a load is actually due: progressive start,
+    near the loaded frontier, or first swap from the original."""
+    with LOCK:
+        song = STATE.get("song") or {}
+        if song.get("id") != sid or song.get("instance") != instance \
+                or STATE["status"] not in ("playing", "paused"):
+            return False
+        if STATE.get("waiting_strip"):
+            return ready_until >= threshold
+        loaded_until = _clamp_duration(song.get("partial_until"))
+        pos = now_pos() if STATE["playing"] else STATE["position"]
+        if not loaded_until:
+            # Resume-override: swap original -> prog, but only once the
+            # frontier is ahead of the playhead; building a splice the
+            # publish step will not load just steals CPU from stripping.
+            return ready_until > pos
+        return pos >= loaded_until - 25
+
+def _splice_prog(parts, original, ready_until, target, cancel_check=None):
+    """Stripped prefix + original tail in ONE encode via filter concat
+    (tail trimmed in-filter; no separate tail file/encode)."""
+    inputs = []
+    for part in parts:
+        inputs += ["-i", str(part)]
+    inputs += ["-i", str(original)]
+    n = len(parts)
+    filt = ("[%d:a]atrim=start=%.3f,asetpts=PTS-STARTPTS[tail];" % (n, ready_until)
+            + "".join("[%d:a]" % i for i in range(n))
+            + "[tail]concat=n=%d:v=0:a=1[out]" % (n + 1))
+    tmp = target.with_name(target.name + ".tmp.mp3")
+    r = run(["ffmpeg", "-y", "-v", "error"] + inputs
+            + ["-filter_complex", filt, "-map", "[out]",
+               "-codec:a", "libmp3lame", "-b:a", "192k", str(tmp)],
+            timeout=180, cancel_check=cancel_check)
+    if r.returncode == 0 and valid_audio(tmp):
+        tmp.replace(target)
+        Path(str(tmp) + ".ok").unlink(missing_ok=True)
+        return True
+    tmp.unlink(missing_ok=True)
+    return False
+
+def strip_vocals_progressive(folder, sid, instance, original, duration,
+                             cancel_check=None, progress=None):
+    """Segment MDX strip with progressive start. Returns True only when
+    the full instrumental.mp3 is ready; partials publish along the way.
+    Any segment failure after the first returns False and the caller
+    swaps back to the original at the current position (never silence,
+    never a queue advance at a segment boundary)."""
+    if not _mdx_available() or not duration \
+            or duration < PROGRESSIVE_MIN_S or duration > 900:
+        return strip_vocals(folder, original, duration, cancel_check, progress)
+    seg_len = float(PROGRESSIVE_SEG_S)
+    starts = []
+    t = 0.0
+    while t < duration - 1:
+        starts.append(t); t += seg_len
+    parts = []
+    threshold = [float(PROGRESSIVE_SEG_S)]  # refined after segment 0 timing
+    strip_started = mono()
+    def _cleanup():
+        for p in parts:
+            p.unlink(missing_ok=True)
+            Path(str(p) + ".ok").unlink(missing_ok=True)
+        for pat in ("instrumental.seg*.mp3", "instrumental.prog*.mp3*",
+                    "instrumental.partial.*", "seg_in.wav*", "seg_raw.mp3*",
+                    "seg_tail.mp3*"):
+            for p in folder.glob(pat):
+                p.unlink(missing_ok=True)
+    _cleanup()  # stale segments/progs from a previous failed strip
+    try:
+        for i, start in enumerate(starts):
+            if cancel_check and cancel_check():
+                _cleanup(); return False
+            end = min(duration, start + seg_len)
+            ctx_start = max(0.0, start - PROGRESSIVE_CTX_S)
+            ctx_end = min(duration, end + PROGRESSIVE_CTX_S)
+            seg_in = folder / "seg_in.wav"
+            r = run(["ffmpeg", "-y", "-v", "error", "-ss", "%.3f" % ctx_start,
+                     "-i", str(original), "-t", "%.3f" % (ctx_end - ctx_start),
+                     "-ac", "2", "-ar", "44100", str(seg_in)],
+                    timeout=120, cancel_check=cancel_check)
+            if r.returncode != 0 or not valid_audio(seg_in):
+                log("progressive: segment extract failed", i)
+                if i == 0:
+                    _cleanup()
+                    return strip_vocals(folder, original, duration,
+                                        cancel_check, progress)
+                return False
+            def _seg_progress(pct, start=start, end=end):
+                if progress:
+                    progress(min(99, int((start + (end - start)
+                                          * pct / 100.0) / duration * 100)))
+            ok = strip_vocals_mdx(folder, seg_in, ctx_end - ctx_start,
+                                  cancel_check=cancel_check,
+                                  progress=_seg_progress,
+                                  out_name="seg_raw.mp3", write_stamp=False, no_peak=True)
+            seg_in.unlink(missing_ok=True)
+            if not ok:
+                if cancel_check and cancel_check():
+                    _cleanup(); return False
+                log("progressive: segment strip failed", i)
+                if i == 0:
+                    _cleanup()
+                    return strip_vocals(folder, original, duration,
+                                        cancel_check, progress)
+                return False
+            part = folder / ("instrumental.seg%d.mp3" % i)
+            r = run(["ffmpeg", "-y", "-v", "error", "-i",
+                     str(folder / "seg_raw.mp3"),
+                     "-ss", "%.3f" % (start - ctx_start),
+                     "-t", "%.3f" % (end - start),
+                     "-codec:a", "libmp3lame", "-b:a", "192k", str(part)],
+                    timeout=120, cancel_check=cancel_check)
+            (folder / "seg_raw.mp3").unlink(missing_ok=True)
+            if r.returncode != 0 or not valid_audio(part):
+                log("progressive: segment trim failed", i)
+                if i == 0 and not (cancel_check and cancel_check()):
+                    # First-segment failure falls back to a whole-song
+                    # strip, like extract/strip failure above; only
+                    # later failures keep the published prog prefix.
+                    _cleanup()
+                    return strip_vocals(folder, original, duration,
+                                        cancel_check, progress)
+                return False
+            parts.append(part)
+            if i == 0:
+                # Measured strip rate (s of work per s of audio, incl.
+                # model reload): start threshold keeps the frontier
+                # ahead of playback even when stripping is slower than
+                # realtime (low-RAM Python path ~1.6x).
+                rate = max(0.2, (mono() - strip_started) / max(1.0, end))
+                if rate > 1.0:
+                    threshold[0] = min(duration, max(
+                        float(PROGRESSIVE_SEG_S),
+                        duration * (1 - 1.0 / rate) + 15))
+                log("progressive: strip rate %.2fx, start threshold %.0fs"
+                    % (rate, threshold[0]), sid)
+            if end < duration - 1 and threshold[0] < duration - 20:
+                if _should_splice(sid, instance, end, threshold[0]):
+                    prog = folder / ("instrumental.prog%d.mp3" % i)
+                    if not _splice_prog(parts, original, end, prog,
+                                        cancel_check) \
+                            or (ffprobe_available() and not duration_close(
+                                probed_duration_cached(prog), duration)):
+                        log("progressive: prog splice failed", i)
+                        if i == 0 and not (cancel_check and cancel_check()):
+                            _cleanup()
+                            return strip_vocals(folder, original, duration,
+                                                cancel_check, progress)
+                        return False
+                    # Keep last two prog files: a TV Range reconnect to
+                    # the previous URL must not 404.
+                    for old in folder.glob("instrumental.prog*.mp3"):
+                        m = re.fullmatch(r"instrumental\.prog(\d+)\.mp3", old.name)
+                        if m and int(m.group(1)) < i - 1:
+                            old.unlink(missing_ok=True)
+                            Path(str(old) + ".ok").unlink(missing_ok=True)
+                    _publish_partial(sid, instance, end, i, threshold[0])
+                else:
+                    _publish_partial(sid, instance, end, None, threshold[0])
+            if progress:
+                try: progress(min(99, int(end / duration * 100)))
+                except Exception: pass
+        # All segments stripped: assemble the full instrumental.
+        target = folder / "instrumental.mp3"
+        if not _concat_mp3(parts, target, cancel_check):
+            log("progressive: final concat failed")
+            return False
+        if ffprobe_available() and not duration_close(
+                probed_duration_cached(target), duration):
+            log("progressive: final duration mismatch")
+            target.unlink(missing_ok=True)
+            return False
+        _write_strip_stamp(folder)
+        (folder / "instrumental.failed.json").unlink(missing_ok=True)
+        _cleanup()
+        if progress:
+            try: progress(100)
+            except Exception: pass
+        return True
+    except Exception as e:
+        log("progressive strip failed:", e)
+        return False
 
 def strip_vocals(folder, original, duration, cancel_check=None, progress=None):
     """MDX (fast) -> Demucs (fallback) instrumental.mp3."""
@@ -1991,15 +2367,64 @@ def _strip_and_swap(folder, sid, original, duration, instance):
                         song = STATE.get("song") or {}
                         if song.get("id") == sid and song.get("instance") == instance \
                                 and STATE["status"] in ("playing", "paused"):
-                            STATE["message"] = ("Stripping vocals… %d%% (waiting to start)" % pct
-                                                if STATE.get("waiting_strip")
-                                                else "Stripping vocals… %d%%" % pct)
-                ok = strip_vocals(folder, original, duration,
-                                  cancel_check=cancelled, progress=progress)
+                            if STATE.get("waiting_strip"):
+                                STATE["message"] = ("Stripping vocals… %d%% "
+                                                    "(waiting to start)" % pct)
+                            elif song.get("partial_until"):
+                                STATE["message"] = "Stripping ahead… %d%%" % pct
+                            else:
+                                STATE["message"] = "Stripping vocals… %d%%" % pct
+                ok = strip_vocals_progressive(
+                    folder, sid, instance, original, duration,
+                    cancel_check=cancelled, progress=progress)
             if not ok:
                 with LOCK:
                     song = STATE.get("song") or {}
-                    if song.get("id") == sid and song.get("instance") == instance:
+                    if song.get("id") == sid and song.get("instance") == instance \
+                            and STATE["status"] in ("playing", "paused"):
+                        if song.get("partial_until"):
+                            # Progressive strip died after publishing:
+                            # keep playing the prog splice (stripped
+                            # prefix + original tail), never swap back
+                            # or end at the frontier.
+                            STATE["message"] = (
+                                "Could not strip vocals fully — vocals "
+                                "return after %.0fs."
+                                % _clamp_duration(song.get("partial_until")))
+                            return
+                        # A prog splice exists but was never loaded
+                        # (frontier behind the playhead at publish, then
+                        # a seek back): load it now rather than playing
+                        # vocals over a stripped prefix we already have.
+                        ready_until = _clamp_duration(
+                            song.get("partial_ready_until"))
+                        ready_seg = song.get("partial_ready_seg")
+                        pos = now_pos() if STATE["playing"] \
+                            else STATE["position"]
+                        prog = folder / ("instrumental.prog%d.mp3" % ready_seg) \
+                            if isinstance(ready_seg, int) else None
+                        try:
+                            prog_ok = prog is not None and prog.is_file() \
+                                and prog.stat().st_size >= 2000
+                        except OSError:
+                            prog_ok = False
+                        if prog_ok and ready_until > pos:
+                            song = dict(song); song["karaoke"] = True
+                            song["partial_until"] = ready_until
+                            song["partial_seg"] = ready_seg
+                            song["audio_url"] = (
+                                "/audio/" + sid
+                                + "?mode=prog&seg=%d&v=%d"
+                                % (ready_seg, instance))
+                            song["start_pos"] = round(pos, 2)
+                            STATE["song"] = song
+                            STATE["position"] = pos
+                            STATE["position_at"] = mono()
+                            set_command("load", song)
+                            STATE["message"] = (
+                                "Could not strip vocals fully — vocals "
+                                "return after %.0fs." % ready_until)
+                            return
                         STATE["message"] = "Could not strip vocals fully."
                 return
             with LOCK:
@@ -2013,7 +2438,9 @@ def _strip_and_swap(folder, sid, original, duration, instance):
                     STATE["message"] = ""; return
                 pos = min(pos, max(0, dur - 1)) if dur else pos
                 song = dict(song); song["karaoke"] = True
-                song["audio_url"] = "/audio/" + sid + "?mode=karaoke&v=%d" % instance
+                song.pop("partial_until", None)
+                song.pop("partial_ready_until", None)
+                song["audio_url"] = "/audio/" + sid + "?mode=karaoke&v=%d-final" % instance
                 song["start_pos"] = round(pos, 2)
                 STATE["song"] = song; STATE["message"] = ""
                 STATE["position"] = pos; STATE["position_at"] = mono()
@@ -2514,6 +2941,7 @@ def delete_song_cache(sid, delay=5):
             # replay gets lyrics instantly instead of re-searching.
             for f in list(folder.glob("original.*")) \
                     + list(folder.glob("instrumental*")) \
+                    + list(folder.glob("seg_*")) \
                     + [folder / "mdx_in.raw", folder / "mdx_out.raw"]:
                 if f.name in ("lyrics.json", "meta.json", "instrumental.failed.json") \
                         or f.name.endswith(".vtt"):
@@ -3017,6 +3445,22 @@ class Handler(BaseHTTPRequestHandler):
             f = None
             if mode == "karaoke":
                 f = _instrumental_file(folder)
+            elif mode == "prog":
+                # Progressive strip splice (stripped prefix + original
+                # tail), immutable per segment. Missing prog is a clean
+                # 404: silently serving the original here would splice
+                # different bytes into a Range request.
+                seg_raw = urllib.parse.parse_qs(
+                    urllib.parse.urlparse(self.path).query).get("seg", [""])[0]
+                if re.fullmatch(r"\d{1,3}", seg_raw or ""):
+                    p = folder / ("instrumental.prog%d.mp3" % int(seg_raw))
+                    try:
+                        if p.is_file() and p.stat().st_size >= 2000:
+                            f = p
+                    except OSError:
+                        pass
+                if f is None:
+                    return self._send(404, {"error": "no audio"})
             if f is None:
                 # Karaoke requested but no instrumental (stripping failed /
                 # not done yet): play the original instead of 404 silence.

@@ -127,7 +127,7 @@ def main(inp, model, outp):
     T = spec.shape[2]; result = np.zeros_like(spec)
     weight = np.zeros(T, dtype=np.float32)
     max_gap = _env_int("DISCOTECA_STRIP_STEP",
-                       _env_int("MDX_STEP", 232, 64, DIM_T), 64, DIM_T)
+                       _env_int("MDX_STEP", 248, 64, DIM_T), 64, DIM_T)
     if T <= DIM_T:
         starts = [0]
     else:
@@ -167,7 +167,9 @@ def main(inp, model, outp):
     wav = audio
     np.nan_to_num(wav, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
     peak = float(np.max(np.abs(wav))) if wav.size else 0.0
-    if peak > 0.99:
+    # Segment strips disable peak-scaling: per-segment gain would make
+    # volume jump at every join. Whole-song strips keep it.
+    if peak > 0.99 and os.environ.get("DISCOTECA_STRIP_NO_PEAK") != "1":
         wav *= 0.99 / peak  # peak-scale, never hard-clip
     print("infer+istft", round(time.time() - t1, 2),
           "total", round(time.time() - t0, 2), flush=True)
