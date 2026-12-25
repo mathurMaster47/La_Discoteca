@@ -144,6 +144,9 @@ input[type=file]:focus:not(:focus-visible) + .filelbl{outline:none}
 .sbtn:disabled{opacity:.4}
 .empty{color:rgba(255,255,255,.58);font-size:14px;padding:8px 0}
 #resultsCard{display:none}
+.seg{display:flex;flex:1;background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.13);border-radius:999px;padding:4px}
+.seg button{flex:1;padding:10px 6px;min-height:40px;font-size:14px;background:transparent;box-shadow:none;font-weight:700;color:rgba(255,255,255,.65)}
+.seg button.on{background:linear-gradient(92deg,#ff2e88,#b44dff);color:#fff;box-shadow:0 6px 18px rgba(255,46,136,.4)}
 .offsetval{min-width:56px;text-align:center;font-weight:800;color:#ffd166;font-variant-numeric:tabular-nums}
 @media(max-width:420px){h1{font-size:28px;letter-spacing:3px;text-indent:3px}.card{padding:16px}button{padding:13px 12px;font-size:15px}
  .controls>*+*{margin-left:14px}#playBtn{width:72px;height:72px}.time{min-width:78px;font-size:12px}
@@ -185,6 +188,13 @@ input[type=file]:focus:not(:focus-visible) + .filelbl{outline:none}
 <input id="file" type="file" accept=".mp3,.m4a,.wav,.opus,.ogg,.flac,.webm">
 <label class="filelbl" id="fileLbl" for="file">＋ File</label>
 </div>
+<div class="row"><label class="toggle"><input id="translit" type="checkbox" checked><span class="track"></span>Pronunciation</label></div>
+<div class="row"><span class="lbl">Stripping</span>
+<div class="seg" role="group" aria-label="Vocal stripping provider">
+<button id="provAuto" onclick="setProvider('auto')">Auto</button>
+<button id="provMvsep" onclick="setProvider('mvsep')">MVSep</button>
+<button id="provFreeai" onclick="setProvider('freeai')">Free.ai</button>
+</div></div>
 <div class="row">
 <button class="grow" id="playMainBtn" onclick="play(false)">▶&nbsp; Play</button>
 <button class="alt grow" id="queueBtn" onclick="play(true)">＋ Queue</button>
@@ -224,7 +234,7 @@ var pendingControl=null,desiredPlaying=null,desiredPlayingAt=0,pendingSeekPos=nu
 var pendingVolume=null,lastVolRetry=0,seekSeq=0,lastSongSig='__';
 var searchResults=[],library={history:[],favourites:[]},searchBusy=false,searchToken=0;
 var libraryBusy=false,lastLibraryAt=0,lastLibrarySig='',favBusy=false,offsetBusy=false;
-var clearHistoryArmedUntil=0;
+var clearHistoryArmedUntil=0,providerBusy=false,pendingProvider=null;
 function el(id){return document.getElementById(id)}
 var ICON_PLAY='<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4.5v15l13-7.5z"/></svg>';
 var ICON_PAUSE='<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4.5h4.5v15H6zM13.5 4.5H18v15h-4.5z"/></svg>';
@@ -1108,8 +1118,29 @@ function show(s){
     lsSet('ladiscoteca_volume',String(s.volume));
   }
   if(typeof s.lyrics_offset==='number')showOffset(s.lyrics_offset);
+  if(pendingProvider===null&&s.strip_provider)paintProvider(s.strip_provider);
+  if(typeof s.show_transliteration==='boolean'&&document.activeElement!==el('translit'))
+    el('translit').checked=s.show_transliteration;
   renderQueue();
 }
+function paintProvider(p){
+  var map={auto:'provAuto',mvsep:'provMvsep',freeai:'provFreeai'};
+  for(var k in map){var b=el(map[k]);if(b){b.className=(k===p?'on':'');b.setAttribute('aria-pressed',k===p?'true':'false');}}
+}
+function setProvider(p){
+  if(providerBusy)return;
+  providerBusy=true;pendingProvider=p;paintProvider(p);
+  post('/strip-provider',{provider:p},{onError:function(err){
+    pendingProvider=null;providerBusy=false;
+    setLocalMsg('Could not switch stripping provider.\n'+((err&&err.fix)||''),undefined,6000);
+  }}).then(function(d){
+    providerBusy=false;pendingProvider=null;
+    if(d&&d.strip_provider)paintProvider(d.strip_provider);
+  },function(){providerBusy=false;pendingProvider=null;});
+}
+el('translit').addEventListener('change',function(){
+  post('/transliteration',{enabled:el('translit').checked});
+});
 function poll(){
   if(!SERVER||pollBusy||pinBlocked||document.hidden)return;
   pollBusy=true;

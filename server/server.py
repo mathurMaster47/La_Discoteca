@@ -37,7 +37,7 @@ if not 1 <= PORT <= 65535:
     # PORT=0 binds a random ephemeral port while start.sh/Funnel wait on the
     # configured one; >65535 died later with a bare OverflowError.
     _fatal_env("PORT=%d" % PORT, "is not a usable port (1-65535)")
-VERSION = "1.6.0"
+VERSION = "1.6.5"
 STARTED_AT = time.time()
 PIN = os.environ.get("LA_DISCOTECA_PIN", "").strip()
 def _env_gb(name, default):
@@ -214,9 +214,15 @@ _LIBRARY = _read_json(LIBRARY_FILE, {})
 if not isinstance(_LIBRARY.get("history"), list): _LIBRARY["history"] = []
 if not isinstance(_LIBRARY.get("favourites"), list): _LIBRARY["favourites"] = []
 
+STRIP_PROVIDERS = ("auto", "mvsep", "freeai")
+def _clean_strip_provider(v):
+    return v if v in STRIP_PROVIDERS else "auto"
+
 def persist_settings():
     _write_json(SETTINGS_FILE, {"volume": STATE["volume"],
-                                "lyrics_offset": STATE["lyrics_offset"]})
+                                "lyrics_offset": STATE["lyrics_offset"],
+                                "strip_provider": STATE.get("strip_provider", "auto"),
+                                "show_transliteration": STATE.get("show_transliteration", True)})
 
 def _clean_entry(e):
     """Validate a history/favourite entry; anything malformed is dropped
@@ -281,6 +287,8 @@ STATE = {
     "volume": _clamp_float(_SETTINGS.get("volume"), 0, 1, 0.8),
     # +offset = lyrics shown earlier (use when lyrics lag the singing).
     "lyrics_offset": _clamp_float(_SETTINGS.get("lyrics_offset"), -10, 10, 0),
+    "strip_provider": _clean_strip_provider(_SETTINGS.get("strip_provider")),
+    "show_transliteration": _SETTINGS.get("show_transliteration") is not False,
     "queue": [],
     # Pause-until-ready hold: status stays "paused" (existing UIs hold the
     # TV correctly) and these flags say why. Cleared individually as each
@@ -305,6 +313,17 @@ STATE = {
     "_wait_release_message": "",
 }
 
+def _cloud_only():
+    """User 2026-12-25: no local fallback, cloud only. Default on when
+    a free cloud key is configured; LA_DISCOTECA_CLOUD_ONLY=0 opts out."""
+    v = os.environ.get("LA_DISCOTECA_CLOUD_ONLY", "").strip().lower()
+    if v in ("1", "true", "yes"):
+        return True
+    if v in ("0", "false", "no"):
+        return False
+    return bool(os.environ.get("MVSEP_API_KEY", "").strip()
+                or os.environ.get("FREEAI_API_KEY", "").strip())
+
 def deps():
     d = {}
     d["yt_dlp"] = bool(shutil.which("yt-dlp")) or _module("yt_dlp")
@@ -316,6 +335,9 @@ def deps():
     d["music_ai"] = bool(os.environ.get("MUSIC_AI_API_KEY", "").strip())
     d["stemsplit"] = bool(os.environ.get("STEMSPLIT_API_KEY", "").strip())
     d["mvsep"] = bool(os.environ.get("MVSEP_API_KEY", "").strip())
+    d["freeai"] = bool(os.environ.get("FREEAI_API_KEY", "").strip())
+    d["cloud_only"] = _cloud_only()
+    d["strip_provider"] = STATE.get("strip_provider", "auto")
     return d
 
 def _module(name):
@@ -588,7 +610,7 @@ _CONS = {'क':'k','ख':'kh','ग':'g','घ':'gh','ङ':'ng','च':'ch','छ':'
 _NUKTA = {'ड':'r','ढ':'rh','क':'q','ख':'kh','ग':'g','ज':'z','फ':'f'}
 _DIGITS = {'०':'0','१':'1','२':'2','३':'3','४':'4','५':'5','६':'6','७':'7','८':'8','९':'9'}
 
-def transliterate(text):
+def _transliterate_devanagari(text):
     if not text or not re.search(r'[\u0900-\u097F]', text):
         return ""
     try:
@@ -688,6 +710,193 @@ def transliterate(text):
                 deleted[idx] = True
     return ''.join(text_ for (text_, _), d in zip(out, deleted) if not d)
 
+# ---- all-script transliteration (pronunciation line) ----
+# Indic scripts (Bengali/Gurmukhi/Gujarati/Oriya/Tamil/Telugu/Kannada/
+# Malayalam) share Devanagari's codepoint layout, so offset-mapping them
+# onto Devanagari reuses the schwa-deletion engine above. Arabic-script
+# (Urdu/Persian/Arabic), Cyrillic, Greek, Hebrew, Armenian, Georgian and
+# Hangul get direct tables. Latin-only lines return "" (no duplicate line).
+_INDIC_BASES = (0x0900, 0x0980, 0x0A00, 0x0A80, 0x0B00, 0x0B80, 0x0C00,
+                0x0C80, 0x0D00)
+def _indic_to_devanagari(text):
+    out, chars, i = [], list(text), 0
+    while i < len(chars):
+        c = chars[i]; cp = ord(c)
+        if cp == 0x0A71:  # Gurmukhi addak: geminate the next consonant
+            nxt = chars[i + 1] if i + 1 < len(chars) else ""
+            if nxt and 0x0A00 <= ord(nxt) < 0x0A80:
+                out.append(chr(0x0900 + ord(nxt) - 0x0A00) + "्")
+            i += 1; continue
+        if cp == 0x0A70:  # Gurmukhi tippi = anusvara
+            out.append("ं"); i += 1; continue
+        if cp in (0x0A01, 0x0A02):  # adak bindi / bindi
+            out.append("ं"); i += 1; continue
+        if cp == 0x0A74:  # ik onkar
+            out.append("ॐ"); i += 1; continue
+        if 0x0D7A <= cp <= 0x0D7F:  # Malayalam chillu letters
+            out.append({"ൺ": "ण्", "ൻ": "न्", "ർ": "र्", "ൽ": "ल्",
+                        "ൾ": "ळ्", "ൿ": "क्"}.get(c, "")); i += 1; continue
+        base = next((b for b in _INDIC_BASES if b <= cp < b + 0x80), None)
+        if base is not None:
+            out.append(chr(0x0900 + cp - base))
+        else:
+            out.append(c)
+        i += 1
+    return "".join(out)
+
+_URDU_WORDS = {"محبت": "mohabbat", "دل": "dil", "پیار": "pyaar",
+ "زندگی": "zindagi", "ہے": "hai", "میں": "mein", "نہیں": "nahin",
+ "کیا": "kya", "بھی": "bhi", "اور": "aur", "سے": "se", "کو": "ko",
+ "کا": "ka", "کی": "ki", "کے": "ke", "نے": "ne", "پر": "par",
+ "یہ": "yeh", "وہ": "woh", "تیرا": "tera", "میرا": "mera",
+ "تیرے": "tere", "میرے": "mere", "ہم": "hum", "تم": "tum",
+ "آپ": "aap", "رات": "raat", "دن": "din", "چاند": "chaand",
+ "خواب": "khwaab", "یاد": "yaad", "درد": "dard", "عشق": "ishq",
+ "جنون": "junoon", "سکون": "sukoon", "خدا": "khuda", "دعا": "dua",
+ "وفا": "wafa", "جان": "jaan", "کتاب": "kitaab", "سلام": "salaam",
+ "تو": "to", "نہ": "na", "رب": "rab", "صنم": "sanam"}
+_ARABIC = {"ا": "aa", "آ": "aa", "ب": "b", "پ": "p", "ت": "t", "ٹ": "t",
+ "ث": "s", "ج": "j", "چ": "ch", "ح": "h", "خ": "kh", "د": "d", "ڈ": "d",
+ "ذ": "z", "ر": "r", "ڑ": "r", "ز": "z", "ژ": "zh", "س": "s", "ش": "sh",
+ "ص": "s", "ض": "z", "ط": "t", "ظ": "z", "ع": "", "غ": "gh", "ف": "f",
+ "ق": "q", "ک": "k", "گ": "g", "ل": "l", "م": "m", "ن": "n", "ں": "n",
+ "و": "o", "ہ": "h", "ھ": "h", "ء": "", "ی": "ee", "ے": "e",
+ "ؤ": "o", "ئ": "ee", "ة": "a", "ى": "a", "ە": "e", "ڧ": "f",
+ "٠": "0", "١": "1", "٢": "2", "٣": "3", "٤": "4", "٥": "5", "٦": "6",
+ "٧": "7", "٨": "8", "٩": "9", "۰": "0", "۱": "1", "۲": "2", "۳": "3",
+ "۴": "4", "۵": "5", "۶": "6", "۷": "7", "۸": "8", "۹": "9"}
+_ARABIC_VOWELS = {"َ": "a", "ِ": "i", "ُ": "u", "ٰ": "aa", "ٖ": "ee"}
+def _transliterate_arabic(text):
+    out = []
+    for word in re.split(r"(\s+)", text):
+        if not word.strip():
+            out.append(word); continue
+        core = word.strip("،۔؟!.,")
+        if core in _URDU_WORDS:
+            out.append(word.replace(core, _URDU_WORDS[core])); continue
+        toks, prev_cons = [], False
+        for idx, c in enumerate(word):
+            if c in _ARABIC_VOWELS:
+                toks.append(_ARABIC_VOWELS[c]); prev_cons = False; continue
+            if c in ("ْ", "ٓ", "ٔ", "ٕ", "ـ"):
+                continue
+            if c == "ّ":  # shadda: geminate previous consonant
+                if toks:
+                    toks.append(toks[-1])
+                continue
+            if c not in _ARABIC:
+                toks.append(c); prev_cons = False; continue
+            v = _ARABIC[c]
+            is_vowel = c in "اآویےؤئىة"
+            if c == "ا" and idx == 0:
+                v = "a"
+            if c == "ہ" and idx == len(word) - 1 and idx > 0:
+                v = "a"; is_vowel = True
+            if prev_cons and not is_vowel and v:
+                toks.append("a")  # unwritten short vowel (approx.)
+            toks.append(v)
+            prev_cons = bool(v) and not is_vowel
+        out.append("".join(toks))
+    return "".join(out)
+
+_SIMPLE_SCRIPTS = [
+ # Cyrillic (Russian/Ukrainian/Bulgarian/Serbian)
+ dict(zip("абвгдеёжзийклмнопрстуфхцчшщъыьэюяєіїґђѓєѕјљњћќџ",
+          "a b v g d e yo zh z i j k l m n o p r s t u f kh ts ch sh shch '' y ' e yu ya ye yi i g dj gj ye dz j lj nj ch kj dzh".split())),
+ # Greek
+ dict(zip("αβγδεζηθικλμνξοπρστυφχψω",
+          "a b g d e z i th i k l m n x o p r s t y f ch ps o".split())),
+ # Hebrew
+ dict(zip("אבגדהוזחטיךכלםמןנסעףפץצקרשת",
+          "' b g d h v z kh t y kh k l m m n n s ' f f ts ts q r sh t".split())),
+ # Armenian
+ dict(zip("աբգդեզէըթժիլխծկհձղճմյնշոչպջռսվտրցւփքօֆ",
+          "a b g d e z e y t zh i l kh ts k h dz gh ch m y n sh o ch p j r s v t r ts w p k o f".split())),
+ # Georgian
+ dict(zip("აბგდევზთიკლმნოპჟრსტუფქღყშჩცძწჭხჯჰ",
+          "a b g d e v z t i k l m n o p zh r s t u p k gh q sh ch ts dz ts ch kh j h".split())),
+]
+def _transliterate_simple(text):
+    text = "".join(c for c in unicodedata.normalize("NFD", text)
+                   if not unicodedata.combining(c))
+    out = []
+    for c in text:
+        low = c.lower()
+        v = next((t[low] for t in _SIMPLE_SCRIPTS if low in t), None)
+        out.append(v if v is not None else c)
+    return "".join(out)
+
+_HANGUL_I = "g kk n d tt r m b pp s ss '' j jj ch k t p h".split()
+_HANGUL_M = "a ae ya yae eo e yeo ye o wa wae oe yo u wo we wi yu eu ui i".split()
+_HANGUL_F = ["", "k", "k", "k", "n", "n", "n", "t", "l", "k", "m", "l",
+             "l", "l", "p", "l", "m", "p", "p", "t", "t", "ng", "t", "t",
+             "k", "t", "p", "t"]
+def _transliterate_hangul(text):
+    out = []
+    for c in text:
+        cp = ord(c)
+        if 0xAC00 <= cp <= 0xD7A3:
+            n = cp - 0xAC00
+            out.append(_HANGUL_I[n // 588] + _HANGUL_M[(n % 588) // 28]
+                       + _HANGUL_F[n % 28])
+        else:
+            out.append(c)
+    return "".join(out)
+
+def _script_of(c):
+    cp = ord(c)
+    if any(b <= cp < b + 0x80 for b in _INDIC_BASES):
+        return "indic"
+    if 0x0600 <= cp <= 0x06FF or 0x0750 <= cp <= 0x077F \
+            or 0x08A0 <= cp <= 0x08FF or 0xFB50 <= cp <= 0xFDFF \
+            or 0xFE70 <= cp <= 0xFEFF:
+        return "arabic"
+    if 0xAC00 <= cp <= 0xD7A3:
+        return "hangul"
+    if 0x0370 <= cp <= 0x03FF or 0x0400 <= cp <= 0x04FF \
+            or 0x0530 <= cp <= 0x058F or 0x0590 <= cp <= 0x05FF \
+            or 0x10A0 <= cp <= 0x10FF:
+        return "simple"
+    return None
+
+def transliterate(text):
+    """Pronunciation line for any script we can romanise; "" for
+    Latin-only lines (the original already is the pronunciation)."""
+    if not text or not re.search(r"[^\x00-\x7F]", text):
+        return ""
+    runs, cur, kind = [], "", None
+    for c in text:
+        k = _script_of(c)
+        if k is None and kind is not None and not c.isspace() \
+                and ord(c) < 0x250:
+            k = kind  # punctuation/digits inside a run stay with it
+        if k != kind:
+            if cur:
+                runs.append((kind, cur))
+            cur, kind = c, k
+        else:
+            cur += c
+    if cur:
+        runs.append((kind, cur))
+    out, converted = [], False
+    for k, run in runs:
+        if k == "indic":
+            out.append(_transliterate_devanagari(_indic_to_devanagari(run)))
+            converted = True
+        elif k == "arabic":
+            out.append(_transliterate_arabic(run)); converted = True
+        elif k == "hangul":
+            out.append(_transliterate_hangul(run)); converted = True
+        elif k == "simple":
+            out.append(_transliterate_simple(run)); converted = True
+        else:
+            out.append(run)
+    if not converted:
+        return ""
+    result = re.sub(r"\s+", " ", "".join(out)).strip()
+    result = result.replace("oee", "oi").replace("aee", "ai")
+    return "" if result.lower() == text.strip().lower() else result
+
 # ---------------- translation (pluggable, no key) ----------------
 def translate_lines(lines, target="en", cancel_check=None):
     """Default: MyMemory free endpoint. Override with TRANSLATE_URL env
@@ -709,7 +918,13 @@ def translate_lines(lines, target="en", cancel_check=None):
             # MyMemory caps q at ~500 BYTES: 450 Devanagari chars is ~1350
             # bytes and silently failed. Truncate by bytes, name Hindi.
             qtext = line.encode("utf-8")[:450].decode("utf-8", "ignore")
-            src = "hi" if re.search(r'[\u0900-\u097F]', line) else "autodetect"
+            src = ("hi" if re.search(r'[\u0900-\u097F]', line) else
+                   "pa" if re.search(r'[\u0A00-\u0A7F]', line) else
+                   "ur" if re.search(r'[\u0600-\u06FF]', line) else
+                   "bn" if re.search(r'[\u0980-\u09FF]', line) else
+                   "ta" if re.search(r'[\u0B80-\u0BFF]', line) else
+                   "te" if re.search(r'[\u0C00-\u0C7F]', line) else
+                   "autodetect")
             q = urllib.parse.urlencode({"q": qtext, "langpair": src + "|" + target})
             with urllib.request.urlopen(base + "?" + q, timeout=max(1, min(8, deadline - time.time()))) as r:
                 data = json.loads(r.read(65536).decode("utf-8", "replace"))
@@ -2176,10 +2391,115 @@ def _splice_prog(parts, original, ready_until, target, cancel_check=None):
 def _mvsep_key():
     return os.environ.get("MVSEP_API_KEY", "").strip()
 
+def _mvsep_status(info):
+    """Job status string from a GET-result payload (shape varies)."""
+    if isinstance(info, dict):
+        for k in ("status", "state"):
+            if isinstance(info.get(k), str):
+                return info[k].strip().lower()
+        data = info.get("data")
+        if isinstance(data, dict):
+            return _mvsep_status(data)
+    return ""
+
+def _mvsep_shape(o, depth=0):
+    """Sanitised result shape for debug logs: keys/types/status and
+    file type/name hints only -- never URLs, hashes of files, or keys."""
+    if depth > 4:
+        return "..."
+    if isinstance(o, dict):
+        out = {}
+        for k, v in list(o.items())[:20]:
+            lk = str(k).lower()
+            if lk in ("status", "state", "success", "type", "stem",
+                      "name", "filename", "file_name", "message",
+                      "queue_count", "current_order", "eta_seconds",
+                      "position", "progress"):
+                out[k] = str(v)[:80]
+            elif isinstance(v, (dict, list)):
+                out[k] = _mvsep_shape(v, depth + 1)
+            elif isinstance(v, str) and v.startswith("http"):
+                out[k] = "<url>"
+            else:
+                out[k] = type(v).__name__
+        return out
+    if isinstance(o, list):
+        return [_mvsep_shape(v, depth + 1) for v in o[:6]]
+    return type(o).__name__
+
+def _mvsep_find_instrum(info):
+    """Instrumental URL from a result payload, or None. Sibling fields
+    (type/name/filename next to a url/link) count as hints: result URLs
+    are often opaque, which previously left us polling a finished job
+    forever because neither the key nor the URL said 'instrum'."""
+    found = []
+    def walk(o, hint=""):
+        if isinstance(o, dict):
+            sib = " ".join(str(v) for k, v in o.items()
+                           if str(k).lower() in ("type", "stem", "name",
+                                                 "filename", "file_name")
+                           and isinstance(v, str))
+            for k, v in o.items():
+                walk(v, (hint + " " + sib + " " + str(k)).lower())
+        elif isinstance(o, list):
+            for v in o:
+                walk(v, hint)
+        elif isinstance(o, str) and o.startswith("http"):
+            found.append((hint, o))
+    walk(info)
+    for hint, u in found:
+        low = hint + " " + u.lower()
+        # sep_type 40 returns files typed "Vocals" and "Other"
+        # (Other = instrumental, verified live 2026-12-25).
+        if "input" in low:
+            continue
+        if any(w in low for w in ("instrum", "accompan", "no_vocal",
+                                  "no-vocal", " other")) \
+                and "vocal" not in low.replace("no_vocal", "") \
+                .replace("no-vocal", ""):
+            return u
+    return None
+
 def _mvsep_one(folder, src, duration, cancel_check, progress, frac0, frac1):
-    """One MVSep separation; returns instrumental Path or raises."""
+    """One MVSep separation; returns instrumental Path or raises.
+    Cloud wait budget (MVSEP_TIMEOUT_S, default 600s incl. queue):
+    user chose cloud-only, so we wait out the queue (logging
+    queue_count/current_order/eta_seconds) rather than falling back
+    to local stripping."""
     key = _mvsep_key()
     sep_type = os.environ.get("MVSEP_SEP_TYPE", "40").strip() or "40"
+    try:
+        budget = float(os.environ.get("MVSEP_TIMEOUT_S", "600"))
+    except ValueError:
+        budget = 600.0
+    budget = max(30.0, min(1800.0, budget))
+    started = mono()
+    deadline = started + budget
+    last_pct = [int(frac0)]
+    phase_at = {}
+    def report(status, eta=None):
+        # Real progress by phase: queue ETA while waiting, elapsed
+        # processing time (typical ~70s) while processing. Monotonic.
+        now = mono()
+        phase_at.setdefault(status, now)
+        if status in ("waiting", "queued"):
+            base = 8
+            if eta:
+                base = max(8, min(30, int(30 - eta / 20)))
+            pct_phase = base
+        elif status == "processing":
+            pct_phase = min(88, 32 + int((now - phase_at[status]) / 70 * 56))
+        elif status in ("distributing", "merging"):
+            pct_phase = 92
+        elif status in ("done", "finished", "completed", "success"):
+            pct_phase = 97
+        else:
+            pct_phase = min(60, 10 + int((now - started) / 10))
+        pct = int(frac0 + (frac1 - frac0) * pct_phase / 100)
+        if progress and pct > last_pct[0]:
+            last_pct[0] = pct
+            try: progress(pct)
+            except Exception: pass
     boundary = "----discoteca" + hashlib.sha256(os.urandom(16)).hexdigest()
     fields = {"api_token": key, "sep_type": sep_type, "output_format": "0"}
     if os.environ.get("MVSEP_ADD_OPT1", "").strip():
@@ -2193,59 +2513,75 @@ def _mvsep_one(folder, src, duration, cancel_check, progress, frac0, frac1):
              "filename=\"%s\"\r\nContent-Type: audio/mpeg\r\n\r\n"
              % (boundary, Path(src).name)).encode() + data
     body += ("\r\n--%s--\r\n" % boundary).encode()
+    log("mvsep: uploading %.1fMB sep_type=%s budget=%.0fs"
+        % (len(data) / 1e6, sep_type, budget), folder.name)
     req = urllib.request.Request(
         "https://www.mvsep.com/api/separation/create", data=body,
         method="POST", headers={
             "Content-Type": "multipart/form-data; boundary=" + boundary,
             "User-Agent": "LaDiscoteca"})
-    with urllib.request.urlopen(req, timeout=300) as r:
+    with urllib.request.urlopen(
+            req, timeout=max(10, deadline - mono())) as r:
         created = json.loads(r.read().decode("utf-8", "replace") or "{}")
     if not created.get("success"):
+        log("mvsep: create rejected shape=%s" % _mvsep_shape(created),
+            folder.name)
         raise RuntimeError("mvsep create failed: %s"
                            % str((created.get("data") or {}).get("message"))[:160])
-    link = (created.get("data") or {}).get("link")
+    cdata = created.get("data") or {}
+    link = cdata.get("link")
+    job_hash = cdata.get("hash") or (str(link).rstrip("/").rsplit("/", 1)[-1]
+                                     if link else "?")
     if not link:
+        log("mvsep: create ok but no link shape=%s" % _mvsep_shape(created),
+            folder.name)
         raise RuntimeError("mvsep create: no result link")
     if link.startswith("/"):
         link = "https://www.mvsep.com" + link
-    deadline = mono() + max(600, int((duration or 180) * 3) + 300)
+    log("mvsep: job hash=%s created in %.0fs, polling (budget %.0fs)"
+        % (job_hash, mono() - started, budget), folder.name)
     url = None
+    last_status = None
+    last_log = 0.0
     while mono() < deadline:
         if cancel_check and cancel_check():
             raise RuntimeError("cancelled")
-        time.sleep(3)
+        report(last_status or "waiting")
+        time.sleep(2)
         req = urllib.request.Request(link, headers={"User-Agent": "LaDiscoteca"})
-        with urllib.request.urlopen(req, timeout=60) as r:
+        with urllib.request.urlopen(
+                req, timeout=max(5, min(15, deadline - mono()))) as r:
             info = json.loads(r.read().decode("utf-8", "replace") or "{}")
-        if progress:
-            try: progress(int(frac0 + (frac1 - frac0) * 0.5))
-            except Exception: pass
-        # Result shapes vary by model: walk JSON for an instrumental URL.
-        found = []
-        def walk(o, key_hint=""):
-            if isinstance(o, dict):
-                for k, v in o.items():
-                    walk(v, str(k).lower())
-            elif isinstance(o, list):
-                for v in o:
-                    walk(v, key_hint)
-            elif isinstance(o, str) and o.startswith("http"):
-                found.append((key_hint, o))
-        walk(info)
-        for hint, u in found:
-            low = (hint + " " + u).lower()
-            if "instrum" in low or "accompan" in low or "no_vocal" in low:
-                url = u; break
+        status = _mvsep_status(info)
+        _d = info.get("data") if isinstance(info, dict) else None
+        eta = _d.get("eta_seconds") if isinstance(_d, dict) else None
+        url = _mvsep_find_instrum(info)
+        now = mono()
+        if status != last_status or now - last_log >= 15:
+            log("mvsep: hash=%s status=%s elapsed=%.0fs shape=%s"
+                % (job_hash, status or "?", now - started,
+                   _mvsep_shape(info)), folder.name)
+            last_status, last_log = status, now
+        report(status, eta if isinstance(eta, (int, float)) else None)
         if url:
             break
-        blob = json.dumps(info).lower()
-        if '"status": "failed"' in blob or "separation failed" in blob:
-            raise RuntimeError("mvsep job failed")
+        if status in ("failed", "error", "cancelled", "canceled"):
+            raise RuntimeError("mvsep job %s (hash=%s)" % (status, job_hash))
+        if status in ("done", "finished", "completed", "success"):
+            # Finished but nothing recognisable: fail NOW with the
+            # shape logged, don't poll a done job until the deadline.
+            log("mvsep: hash=%s DONE but no instrumental found shape=%s"
+                % (job_hash, _mvsep_shape(info)), folder.name)
+            raise RuntimeError("mvsep done, no instrumental in result")
     if not url:
-        raise RuntimeError("mvsep job timed out / no instrumental in result")
+        raise RuntimeError(
+            "mvsep timed out after %.0fs (hash=%s last status=%s); "
+            "cloud-only, no local fallback" % (budget, job_hash, last_status or "?"))
+    log("mvsep: hash=%s instrumental ready in %.0fs, downloading"
+        % (job_hash, mono() - started), folder.name)
     raw = folder / ("mvsep_%s.raw" % hashlib.sha256(url.encode()).hexdigest()[:8])
     req = urllib.request.Request(url, headers={"User-Agent": "LaDiscoteca"})
-    with urllib.request.urlopen(req, timeout=300) as r, open(raw, "wb") as f:
+    with urllib.request.urlopen(req, timeout=60) as r, open(raw, "wb") as f:
         shutil.copyfileobj(r, f, 1024 * 256)
     return raw
 
@@ -2420,12 +2756,150 @@ def strip_vocals_stemsplit(folder, original, duration, cancel_check=None,
         _API_FAILED.add("stemsplit:" + str(folder))
         return False
 
+
+# --- Free.ai cloud stripper (second FREE provider) ---------------------
+# 30,000 free tokens/day, ~3,000/song or ~1,000/min (free.ai, checked
+# 2026-12-25) = roughly 10 songs/day free. Mel-Band RoFormer + SCNet.
+# Key ONLY from FREEAI_API_KEY in ~/.config/la-discoteca.env (free.ai
+# email signup, no card), never chat/logged. API shape per free.ai docs
+# pages: POST /v1/audio/separate/ mode=instrumental -> job_id to poll.
+# Response parsing is generic + shape-logged (untested without a key).
+
+def _freeai_key():
+    return os.environ.get("FREEAI_API_KEY", "").strip()
+
+def strip_vocals_freeai(folder, original, duration, cancel_check=None,
+                        progress=None):
+    key = _freeai_key()
+    if not key or ("freeai:" + str(folder)) in _API_FAILED:
+        return False
+    started = mono()
+    try:
+        if progress:
+            try: progress(5)
+            except Exception: pass
+        boundary = "----discoteca" + hashlib.sha256(os.urandom(16)).hexdigest()
+        data = Path(original).read_bytes()
+        body = ("--%s\r\nContent-Disposition: form-data; name=\"mode\""
+                "\r\n\r\ninstrumental\r\n" % boundary).encode()
+        body += ("--%s\r\nContent-Disposition: form-data; name=\"model\""
+                 "\r\n\r\ndemucs\r\n" % boundary).encode()
+        body += ("--%s\r\nContent-Disposition: form-data; name=\"file\"; "
+                 "filename=\"%s\"\r\nContent-Type: audio/mpeg\r\n\r\n"
+                 % (boundary, Path(original).name)).encode() + data
+        body += ("\r\n--%s--\r\n" % boundary).encode()
+        info = None
+        last_err = None
+        for path in ("/v1/audio/separate/", "/v1/music/separate/"):
+            req = urllib.request.Request(
+                "https://api.free.ai" + path, data=body, method="POST",
+                headers={"Authorization": "Bearer " + key,
+                         "Content-Type": "multipart/form-data; boundary="
+                         + boundary, "User-Agent": "LaDiscoteca"})
+            try:
+                with urllib.request.urlopen(req, timeout=120) as r:
+                    info = json.loads(r.read().decode("utf-8", "replace")
+                                      or "{}")
+                log("freeai: POST %s shape=%s" % (path, _mvsep_shape(info)),
+                    folder.name)
+                break
+            except Exception as e:
+                last_err = e
+                log("freeai: POST %s failed: %s" % (path, str(e)[:160]),
+                    folder.name)
+        if info is None:
+            raise RuntimeError("freeai create failed: %s" % last_err)
+        deadline = started + 600
+        url = _mvsep_find_instrum(info)
+        job = None
+        if isinstance(info, dict):
+            job = info.get("job_id") or info.get("id") or (
+                (info.get("data") or {}).get("job_id")
+                if isinstance(info.get("data"), dict) else None)
+        while not url and job and mono() < deadline:
+            if cancel_check and cancel_check():
+                raise RuntimeError("cancelled")
+            time.sleep(3)
+            if progress:
+                try: progress(min(90, 10 + int((mono() - started) / 6)))
+                except Exception: pass
+            for path in ("/v1/audio/separate/%s/" % job,
+                         "/v1/music/separate/%s/" % job,
+                         "/v1/jobs/%s/" % job):
+                req = urllib.request.Request(
+                    "https://api.free.ai" + path,
+                    headers={"Authorization": "Bearer " + key,
+                             "User-Agent": "LaDiscoteca"})
+                try:
+                    with urllib.request.urlopen(req, timeout=30) as r:
+                        info = json.loads(
+                            r.read().decode("utf-8", "replace") or "{}")
+                    break
+                except Exception:
+                    info = None
+            if info is None:
+                continue
+            log("freeai: job=%s status=%s shape=%s"
+                % (job, _mvsep_status(info) or "?", _mvsep_shape(info)),
+                folder.name)
+            url = _mvsep_find_instrum(info)
+            if not url and isinstance(info, dict):
+                for k in ("instrumental_url", "audio_url", "url",
+                          "download_url", "result_url"):
+                    v = info.get(k) or ((info.get("data") or {}).get(k)
+                                        if isinstance(info.get("data"),
+                                                      dict) else None)
+                    if isinstance(v, str) and v.startswith("http"):
+                        url = v; break
+            if _mvsep_status(info) in ("failed", "error"):
+                raise RuntimeError("freeai job failed")
+        if not url:
+            raise RuntimeError("freeai: no instrumental URL (shape logged)")
+        raw = folder / "freeai.raw"
+        req = urllib.request.Request(url,
+                                     headers={"User-Agent": "LaDiscoteca"})
+        with urllib.request.urlopen(req, timeout=120) as r, \
+                open(raw, "wb") as f:
+            shutil.copyfileobj(r, f, 1024 * 256)
+        tmp = folder / "instrumental.tmp.mp3"
+        enc = run(["ffmpeg", "-y", "-v", "error", "-i", str(raw),
+                   "-codec:a", "libmp3lame", "-b:a", "192k", str(tmp)],
+                  timeout=180, cancel_check=cancel_check)
+        raw.unlink(missing_ok=True)
+        if enc.returncode != 0 or not valid_audio(tmp) or (
+                duration and ffprobe_available()
+                and not duration_close(probed_duration_cached(tmp),
+                                       duration)):
+            tmp.unlink(missing_ok=True)
+            raise RuntimeError("freeai download invalid")
+        tmp.replace(folder / "instrumental.mp3")
+        _write_strip_stamp(folder)
+        (folder / "instrumental.failed.json").unlink(missing_ok=True)
+        log("freeai strip done in %.0fs" % (mono() - started), folder.name)
+        if progress:
+            try: progress(100)
+            except Exception: pass
+        return True
+    except Exception as e:
+        log("freeai strip failed:", str(e)[:200])
+        _API_FAILED.add("freeai:" + str(folder))
+        return False
+
 def strip_vocals_cloud(folder, original, duration, cancel_check=None,
                        progress=None):
-    """Free first: MVSep (50 free/day), then paid backups, then local."""
-    if _mvsep_key() and strip_vocals_mvsep(
-            folder, original, duration, cancel_check, progress):
-        return True
+    """Cloud only (user): chosen provider first (controller toggle,
+    persisted), other free provider as fallback, then paid backups.
+    Auto = MVSep (50 free/day) -> Free.ai (~10 free/day)."""
+    order = [("mvsep", _mvsep_key, strip_vocals_mvsep),
+             ("freeai", _freeai_key, strip_vocals_freeai)]
+    chosen = STATE.get("strip_provider", "auto")
+    if chosen == "freeai":
+        order.reverse()
+    log("strip provider order: %s (setting=%s)"
+        % (" -> ".join(n for n, _, _ in order), chosen), folder.name)
+    for _name, _key, _fn in order:
+        if _key() and _fn(folder, original, duration, cancel_check, progress):
+            return True
     if _stemsplit_key() and strip_vocals_stemsplit(
             folder, original, duration, cancel_check, progress):
         return True
@@ -2560,6 +3034,9 @@ def strip_vocals_progressive(folder, sid, instance, original, duration,
     if strip_vocals_cloud(folder, original, duration,
                           cancel_check, progress):
         return True
+    if _cloud_only():
+        log("cloud stripping failed; cloud-only, no local fallback", sid)
+        return False
     if not _mdx_available() or not duration \
             or duration < PROGRESSIVE_MIN_S or duration > 900:
         return strip_vocals(folder, original, duration, cancel_check, progress)
@@ -2710,6 +3187,9 @@ def strip_vocals(folder, original, duration, cancel_check=None, progress=None):
     if strip_vocals_cloud(folder, original, duration,
                           cancel_check, progress):
         return True
+    if _cloud_only():
+        log("cloud stripping failed; cloud-only, no local fallback")
+        return False
     if strip_vocals_mdx(folder, original, duration, cancel_check, progress):
         return True
     if cancel_check and cancel_check():
@@ -3858,7 +4338,29 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(404, {"error": "no lyrics"})
             if not _valid_lyrics_data(body, allow_none=True):
                 return self._send(404, {"error": "no lyrics"})
-            etag = '"%d-%d"' % (st.st_size, st.st_mtime_ns)
+            # Fill missing transliteration on the fly: lyrics cached
+            # before a script was supported (e.g. Gurmukhi) get their
+            # pronunciation line without a refetch.
+            try:
+                _lyr = json.loads(body.decode("utf-8"))
+                _changed = False
+                for _l in _lyr.get("lines") or []:
+                    if isinstance(_l, dict) and not STATE.get("show_transliteration", True) \
+                            and _l.get("transliteration"):
+                        _l["transliteration"] = ""; _changed = True
+                    elif isinstance(_l, dict) and STATE.get("show_transliteration", True) \
+                            and not _l.get("transliteration") \
+                            and isinstance(_l.get("text"), str):
+                        _tr = transliterate(_l["text"])
+                        if _tr:
+                            _l["transliteration"] = _tr[:500]
+                            _changed = True
+                if _changed:
+                    body = _dumps(_lyr).encode("utf-8")
+            except Exception:
+                _changed = False
+            etag = '"%d-%d%s"' % (st.st_size, st.st_mtime_ns,
+                                  "-tr%d" % (1 if STATE.get("show_transliteration", True) else 0) if _changed else "")
             if self.headers.get("If-None-Match") == etag:
                 self.send_response(304)
                 self._responded = True
@@ -4330,6 +4832,20 @@ class Handler(BaseHTTPRequestHandler):
                 STATE["volume"] = _clamp_float(body.get("volume"), 0, 1, _old)
                 set_command("volume", STATE["volume"])
                 if abs(STATE["volume"] - _old) > 0.001:
+                    persist_settings()
+            elif path == "/strip-provider":
+                prov = body.get("provider")
+                if prov not in STRIP_PROVIDERS:
+                    code, payload = 400, {"error": "provider must be auto, mvsep or freeai."}
+                else:
+                    STATE["strip_provider"] = prov
+                    persist_settings()
+                    log("strip provider set to %s" % prov)
+            elif path == "/transliteration":
+                if not isinstance(body.get("enabled"), bool):
+                    code, payload = 400, {"error": "enabled must be true or false."}
+                else:
+                    STATE["show_transliteration"] = body["enabled"]
                     persist_settings()
             elif path == "/lyrics-offset":
                 if body.get("reset") is True:

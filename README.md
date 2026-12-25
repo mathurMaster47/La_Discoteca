@@ -320,7 +320,22 @@ volume and the karaoke toggle also persist on the controller device.
   SDR instrum 18.20, lead+backing removed); songs over 9 min auto-chunk
   into <=9min pieces and rejoin (~450 min/day free). Set MVSEP_API_KEY
   in ~/.config/la-discoteca.env (mvsep.com sign up > API page).
-  Local fallback stays KARA progressive: UVR_MDXNET_3_9662 (all-vocals)
+  v1.6.2: cloud-only (no local fallback when a cloud key is set).
+  MVSep result stem is typed "Other" (fixed: previously missed, job
+  looked stuck at a fake 47%); queue_count/current_order/eta_seconds
+  logged, real phase progress, 600s queue wait (MVSEP_TIMEOUT_S).
+  Second free provider: Free.ai (30k tokens/day, ~10 songs/day),
+  FREEAI_API_KEY in env. Verified live: MVSep strip 48s.
+  v1.6.3: controller Stripping toggle Auto/MVSep/Free.ai (persisted
+  server setting, POST /strip-provider); chosen provider tried first,
+  other free provider is fallback. Auto = MVSep first.
+  v1.6.5: transliteration for all scripts (Devanagari, Gurmukhi
+  Punjabi, Bengali, Tamil, Telugu, Kannada, Malayalam, Gujarati,
+  Oriya, Urdu/Arabic, Cyrillic, Greek, Hebrew, Armenian, Georgian,
+  Hangul); cached lyrics filled on serve; Pronunciation toggle in
+  controller (persisted, POST /transliteration). Start command on
+  Chromebook: ladiscoteca
+  Local KARA progressive (only if cloud-only opted out): UVR_MDXNET_3_9662 (all-vocals)
   measured 73s per 20s Sapphire clip on N100 (3.7x realtime, centre RMS
   0.225 vs KARA 0.246 vs orig 0.307) -- cleaner but too slow; available
   via LA_DISCOTECA_MDX_MODEL.
