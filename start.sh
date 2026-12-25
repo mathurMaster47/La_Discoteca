@@ -77,13 +77,14 @@ elif [ "$MODE" != "check" ]; then
 # This file is sourced as shell: no spaces around =, quote the PIN if it has
 # spaces/special characters, e.g. LA_DISCOTECA_PIN='my pin!'. Never commit it.
 #LA_DISCOTECA_PIN=change-me
-# Cloud vocal removal (fastest first). StemSplit: sign up at stemsplit.io
-# (5 free minutes), Settings > API Keys, paste key here (never in chat).
+# Cloud vocal removal (free first). MVSep FREE account = 50 separations/day
+# (<=10min each, longer auto-chunked). mvsep.com sign up > API page, paste key:
+#MVSEP_API_KEY=paste-key-here
+# Paid backups optional:
 #STEMSPLIT_API_KEY=sk_live_paste-key-here
 #STEMSPLIT_QUALITY=BALANCED
-# Music.AI (Moises API) backup: sign up at music.ai, Settings > Applications.
 #MUSIC_AI_API_KEY=paste-key-here
-# Without any key the local MDX stripper runs (slow, backing vocals audible).
+# Without any key local MDX KARA runs.
 PORT=8080
 #POT_DIR=$HOME/pot/server
 #LA_DISCOTECA_DIR=$HOME/tv/La_Discoteca/La_Discoteca

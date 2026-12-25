@@ -314,7 +314,18 @@ volume and the karaoke toggle also persist on the controller device.
   whole-song strip. Whisper fallback defers while any strip is running
   (LRCLIB/transcript stay immediate) and retries in the background, so
   it no longer contends CPU/RAM with stripping or holds playback.
-  Non-karaoke plays original audio. v1.5.0: user test 2026-12-25 took
+  Non-karaoke plays original audio. v1.6.0: free-forever route. StemSplit's 5 free minutes rejected
+  (songs may last hours). Primary is now MVSep: free registered account
+  = 50 separations/day, <=10min/100MB each, BS Roformer (sep_type 40,
+  SDR instrum 18.20, lead+backing removed); songs over 9 min auto-chunk
+  into <=9min pieces and rejoin (~450 min/day free). Set MVSEP_API_KEY
+  in ~/.config/la-discoteca.env (mvsep.com sign up > API page).
+  Local fallback stays KARA progressive: UVR_MDXNET_3_9662 (all-vocals)
+  measured 73s per 20s Sapphire clip on N100 (3.7x realtime, centre RMS
+  0.225 vs KARA 0.246 vs orig 0.307) -- cleaner but too slow; available
+  via LA_DISCOTECA_MDX_MODEL.
+  HF ZeroGPU rejected (5 GPU-min/day free), Replicate/Colab paid or
+  disconnect-prone, Pi 5 CPU slower than Chromebook. v1.5.0: user test 2026-12-25 took
   ~4 min locally and backing vocals stayed audible (KARA keeps them by
   design; Inst_HQ_3 removes them but is ~7.8x realtime on the N100).
   Fix: cloud stripping, fastest first. Primary StemSplit (HTDemucs FT

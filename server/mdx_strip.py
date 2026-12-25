@@ -44,6 +44,10 @@ def _profile(model_path):
     name = os.path.basename(model_path or "").lower()
     if "inst_hq_3" in name or "inst-hq-3" in name:
         N_FFT, DIM_F, DIRECT, COMPENSATE = 6144, 3072, True, 1.022
+    elif "9662" in name:
+        # All-vocals model at KARA-like speed (dim_f 2048): lead AND
+        # backing vocals removed, unlike KARA which keeps backing.
+        N_FFT, DIM_F, DIRECT, COMPENSATE = 6144, 2048, False, 1.035
     elif "kara" in name:
         N_FFT, DIM_F, DIRECT, COMPENSATE = 4096, 2048, False, 1.05
     N_FFT = _env_int("MDX_NFFT", N_FFT, 512, 16384)

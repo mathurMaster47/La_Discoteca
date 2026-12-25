@@ -37,7 +37,7 @@ if not 1 <= PORT <= 65535:
     # PORT=0 binds a random ephemeral port while start.sh/Funnel wait on the
     # configured one; >65535 died later with a bare OverflowError.
     _fatal_env("PORT=%d" % PORT, "is not a usable port (1-65535)")
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 STARTED_AT = time.time()
 PIN = os.environ.get("LA_DISCOTECA_PIN", "").strip()
 def _env_gb(name, default):
@@ -315,6 +315,7 @@ def deps():
     d["ffprobe"] = bool(shutil.which("ffprobe"))
     d["music_ai"] = bool(os.environ.get("MUSIC_AI_API_KEY", "").strip())
     d["stemsplit"] = bool(os.environ.get("STEMSPLIT_API_KEY", "").strip())
+    d["mvsep"] = bool(os.environ.get("MVSEP_API_KEY", "").strip())
     return d
 
 def _module(name):
@@ -1880,13 +1881,16 @@ def _mdx_model():
     for cand in [os.environ.get("LA_DISCOTECA_MDX_MODEL"),
                  str(ROOT.parent / "models" / "UVR_MDXNET_KARA.onnx"),
                  str(Path.home() / ".local/share/la-discoteca/UVR_MDXNET_KARA.onnx"),
+                 # 9662 removes backing too but measured 73s/20s clip on
+                 # N100 (3.7x realtime) vs KARA ~1x: env-select only.
+                 str(ROOT.parent / "models" / "UVR_MDXNET_3_9662.onnx"),
                  str(ROOT.parent / "models" / "UVR-MDX-NET-Inst_HQ_3.onnx"),
                  str(Path.home() / ".local/share/la-discoteca/UVR-MDX-NET-Inst_HQ_3.onnx")]:
         if cand and Path(cand).is_file():
             return Path(cand)
     return None
 
-STRIP_STAMP_VERSION = 3  # bump when stripper params/model handling change
+STRIP_STAMP_VERSION = 4  # bump when stripper params/model handling change
 
 def _strip_stamp():
     model = _mdx_model()
@@ -1897,7 +1901,8 @@ def _strip_stamp():
         sig = None
     return {"v": STRIP_STAMP_VERSION, "model": sig,
             "api": bool(os.environ.get("MUSIC_AI_API_KEY", "").strip()
-                        or os.environ.get("STEMSPLIT_API_KEY", "").strip()),
+                        or os.environ.get("STEMSPLIT_API_KEY", "").strip()
+                        or os.environ.get("MVSEP_API_KEY", "").strip()),
             "step": os.environ.get("DISCOTECA_STRIP_STEP", "248"),
             "compensate": os.environ.get("DISCOTECA_STRIP_COMPENSATE", "")}
 
@@ -1922,6 +1927,11 @@ def _mdx_available():
 def _mdx_profile_env(model):
     """Rust stripper params for the model (python stripper profiles itself)."""
     name = (model.name if model else "").lower()
+    if "9662" in name:
+        return {"MDX_NFFT": "6144", "MDX_DIMF": "2048",
+                "DISCOTECA_STRIP_DIRECT": "0",
+                "DISCOTECA_STRIP_COMPENSATE":
+                    os.environ.get("DISCOTECA_STRIP_COMPENSATE", "1.035")}
     if "inst_hq_3" in name:
         return {"MDX_NFFT": "6144", "MDX_DIMF": "3072",
                 "DISCOTECA_STRIP_DIRECT": "1",
@@ -2153,6 +2163,165 @@ def _splice_prog(parts, original, ready_until, target, cancel_check=None):
 
 
 
+# --- MVSep cloud stripper (FREE primary) ------------------------------
+# Free registered account: 50 separations/day, <=10min/100MB per file,
+# 1 concurrent, limited API (mvsep.com plans, checked 2026-12-25).
+# That is ~50 songs/day free forever, vs StemSplit 5 free minutes total.
+# BS Roformer sep_type 40 (SDR instrum 18.20 default) removes lead AND
+# backing vocals. Songs >9min are chunked into <=9min pieces (each
+# counts as one separation) and rejoined, so hour-long songs work.
+# Key ONLY from MVSEP_API_KEY in ~/.config/la-discoteca.env (mvsep.com
+# sign up > API page), never chat/logged. Failure -> next provider/local.
+
+def _mvsep_key():
+    return os.environ.get("MVSEP_API_KEY", "").strip()
+
+def _mvsep_one(folder, src, duration, cancel_check, progress, frac0, frac1):
+    """One MVSep separation; returns instrumental Path or raises."""
+    key = _mvsep_key()
+    sep_type = os.environ.get("MVSEP_SEP_TYPE", "40").strip() or "40"
+    boundary = "----discoteca" + hashlib.sha256(os.urandom(16)).hexdigest()
+    fields = {"api_token": key, "sep_type": sep_type, "output_format": "0"}
+    if os.environ.get("MVSEP_ADD_OPT1", "").strip():
+        fields["add_opt1"] = os.environ["MVSEP_ADD_OPT1"].strip()
+    body = b""
+    for k, v in fields.items():
+        body += ("--%s\r\nContent-Disposition: form-data; name=\"%s\""
+                 "\r\n\r\n%s\r\n" % (boundary, k, v)).encode()
+    data = Path(src).read_bytes()
+    body += ("--%s\r\nContent-Disposition: form-data; name=\"audiofile\"; "
+             "filename=\"%s\"\r\nContent-Type: audio/mpeg\r\n\r\n"
+             % (boundary, Path(src).name)).encode() + data
+    body += ("\r\n--%s--\r\n" % boundary).encode()
+    req = urllib.request.Request(
+        "https://www.mvsep.com/api/separation/create", data=body,
+        method="POST", headers={
+            "Content-Type": "multipart/form-data; boundary=" + boundary,
+            "User-Agent": "LaDiscoteca"})
+    with urllib.request.urlopen(req, timeout=300) as r:
+        created = json.loads(r.read().decode("utf-8", "replace") or "{}")
+    if not created.get("success"):
+        raise RuntimeError("mvsep create failed: %s"
+                           % str((created.get("data") or {}).get("message"))[:160])
+    link = (created.get("data") or {}).get("link")
+    if not link:
+        raise RuntimeError("mvsep create: no result link")
+    if link.startswith("/"):
+        link = "https://www.mvsep.com" + link
+    deadline = mono() + max(600, int((duration or 180) * 3) + 300)
+    url = None
+    while mono() < deadline:
+        if cancel_check and cancel_check():
+            raise RuntimeError("cancelled")
+        time.sleep(3)
+        req = urllib.request.Request(link, headers={"User-Agent": "LaDiscoteca"})
+        with urllib.request.urlopen(req, timeout=60) as r:
+            info = json.loads(r.read().decode("utf-8", "replace") or "{}")
+        if progress:
+            try: progress(int(frac0 + (frac1 - frac0) * 0.5))
+            except Exception: pass
+        # Result shapes vary by model: walk JSON for an instrumental URL.
+        found = []
+        def walk(o, key_hint=""):
+            if isinstance(o, dict):
+                for k, v in o.items():
+                    walk(v, str(k).lower())
+            elif isinstance(o, list):
+                for v in o:
+                    walk(v, key_hint)
+            elif isinstance(o, str) and o.startswith("http"):
+                found.append((key_hint, o))
+        walk(info)
+        for hint, u in found:
+            low = (hint + " " + u).lower()
+            if "instrum" in low or "accompan" in low or "no_vocal" in low:
+                url = u; break
+        if url:
+            break
+        blob = json.dumps(info).lower()
+        if '"status": "failed"' in blob or "separation failed" in blob:
+            raise RuntimeError("mvsep job failed")
+    if not url:
+        raise RuntimeError("mvsep job timed out / no instrumental in result")
+    raw = folder / ("mvsep_%s.raw" % hashlib.sha256(url.encode()).hexdigest()[:8])
+    req = urllib.request.Request(url, headers={"User-Agent": "LaDiscoteca"})
+    with urllib.request.urlopen(req, timeout=300) as r, open(raw, "wb") as f:
+        shutil.copyfileobj(r, f, 1024 * 256)
+    return raw
+
+def strip_vocals_mvsep(folder, original, duration, cancel_check=None,
+                       progress=None):
+    key = _mvsep_key()
+    if not key or ("mvsep:" + str(folder)) in _API_FAILED:
+        return False
+    started = mono()
+    chunks = []
+    try:
+        if progress:
+            try: progress(5)
+            except Exception: pass
+        dur = duration or probed_duration_cached(original) or 180
+        if dur <= 540:
+            parts = [(Path(original), dur)]
+        else:
+            # Free tier caps files at 10 min: split, separate, rejoin.
+            n = int(dur // 540) + 1
+            parts = []
+            for i in range(n):
+                seg = folder / ("mvsep_chunk_%d.mp3" % i)
+                r = run(["ffmpeg", "-y", "-v", "error", "-ss", str(i * 540),
+                         "-t", "540", "-i", str(original),
+                         "-codec:a", "libmp3lame", "-b:a", "192k", str(seg)],
+                        timeout=300, cancel_check=cancel_check)
+                if r.returncode != 0 or not valid_audio(seg):
+                    raise RuntimeError("mvsep chunk split failed")
+                chunks.append(seg)
+                parts.append((seg, min(540, dur - i * 540)))
+            log("mvsep: %d chunks for %.0fs song" % (n, dur), folder.name)
+        raws = []
+        for i, (src, d) in enumerate(parts):
+            raw = _mvsep_one(folder, src, d, cancel_check, progress,
+                             5 + 85 * i / len(parts),
+                             5 + 85 * (i + 1) / len(parts))
+            raws.append(raw); chunks.append(raw)
+            log("mvsep chunk %d/%d done" % (i + 1, len(parts)), folder.name)
+        tmp = folder / "instrumental.tmp.mp3"
+        if len(raws) == 1:
+            enc = run(["ffmpeg", "-y", "-v", "error", "-i", str(raws[0]),
+                       "-codec:a", "libmp3lame", "-b:a", "192k", str(tmp)],
+                      timeout=180, cancel_check=cancel_check)
+        else:
+            lst = folder / "mvsep_concat.txt"
+            lst.write_text("".join("file '%s'\n" % r.name for r in raws))
+            chunks.append(lst)
+            enc = run(["ffmpeg", "-y", "-v", "error", "-f", "concat",
+                       "-safe", "0", "-i", str(lst),
+                       "-codec:a", "libmp3lame", "-b:a", "192k", str(tmp)],
+                      timeout=300, cancel_check=cancel_check)
+        if enc.returncode != 0 or not valid_audio(tmp) or (
+                duration and ffprobe_available()
+                and not duration_close(probed_duration_cached(tmp), duration)):
+            tmp.unlink(missing_ok=True)
+            raise RuntimeError("mvsep download invalid")
+        tmp.replace(folder / "instrumental.mp3")
+        Path(str(tmp) + ".ok").unlink(missing_ok=True)
+        _write_strip_stamp(folder)
+        (folder / "instrumental.failed.json").unlink(missing_ok=True)
+        log("mvsep strip done in %.0fs" % (mono() - started), folder.name)
+        if progress:
+            try: progress(100)
+            except Exception: pass
+        return True
+    except Exception as e:
+        log("mvsep strip failed, falling back:", str(e)[:200])
+        _API_FAILED.add("mvsep:" + str(folder))
+        return False
+    finally:
+        for c in chunks:
+            try: Path(c).unlink(missing_ok=True)
+            except Exception: pass
+
+
 # --- StemSplit cloud stripper (primary: fastest benchmarked) ----------
 # HTDemucs FT on GPU; independent benchmark 2026: ~42s end-to-end for a
 # 4-min song vs LALAL.AI 58s / Moises 75s. 5 free minutes on signup,
@@ -2253,7 +2422,10 @@ def strip_vocals_stemsplit(folder, original, duration, cancel_check=None,
 
 def strip_vocals_cloud(folder, original, duration, cancel_check=None,
                        progress=None):
-    """Fastest first: StemSplit, then Music.AI, then local (caller)."""
+    """Free first: MVSep (50 free/day), then paid backups, then local."""
+    if _mvsep_key() and strip_vocals_mvsep(
+            folder, original, duration, cancel_check, progress):
+        return True
     if _stemsplit_key() and strip_vocals_stemsplit(
             folder, original, duration, cancel_check, progress):
         return True
