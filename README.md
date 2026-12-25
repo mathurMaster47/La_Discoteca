@@ -314,7 +314,23 @@ volume and the karaoke toggle also persist on the controller device.
   whole-song strip. Whisper fallback defers while any strip is running
   (LRCLIB/transcript stay immediate) and retries in the background, so
   it no longer contends CPU/RAM with stripping or holds playback.
-  Non-karaoke plays original audio.
+  Non-karaoke plays original audio. v1.5.0: user test 2026-12-25 took
+  ~4 min locally and backing vocals stayed audible (KARA keeps them by
+  design; Inst_HQ_3 removes them but is ~7.8x realtime on the N100).
+  Fix: cloud stripping, fastest first. Primary StemSplit (HTDemucs FT
+  GPU; independent 2026 benchmark ~42s end-to-end per 4-min song vs
+  LALAL.AI 58s / Moises 75s; 5 free minutes, then credits 1/s,
+  $2/10min-$30/300min at stemsplit.io/pricing, checked 2026-12-25):
+  set `STEMSPLIT_API_KEY` in `~/.config/la-discoteca.env`
+  (stemsplit.io sign up > Settings > API Keys; quality
+  `STEMSPLIT_QUALITY=FAST|BALANCED|BEST`, default BALANCED,
+  instrumental-only MP3, 2s polling). Backup Music.AI (Moises API,
+  `MUSIC_AI_API_KEY`, workflow `music-ai/stems-vocals-accompaniment`,
+  instrumental stem listed $0.05/min at music.ai/pricing). Any cloud
+  failure falls back to the next provider, then local progressive MDX.
+  Keys go in the env file only (never chat); `./start.sh restart`.
+  Model profiles: stripper now supports Inst_HQ_3 (6144/3072, direct
+  instrumental, compensate 1.022) via `LA_DISCOTECA_MDX_MODEL`.
   Training our own model: feasible later (small U-Net spectrogram mask,
   MUSDB18 + Demucs-distilled targets, ONNX export), but days of training
   for likely worse quality than MDX — not worth it vs Rust inference now.

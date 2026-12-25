@@ -1,5 +1,17 @@
 #!/usr/bin/env python3
-"""MDX-Net ONNX vocal stripper (UVR_MDXNET_KARA: n_fft 4096, dim_f 2048, dim_t 256)."""
+"""MDX-Net ONNX vocal stripper.
+
+Model profiles by filename:
+- UVR-MDX-NET-Inst_HQ_3 (default): predicts the INSTRUMENTAL directly
+  (n_fft 6144, dim_f 3072, compensate 1.022). Cleanest backing track:
+  lead AND backing vocals are removed.
+- UVR_MDXNET_KARA: predicts lead vocals to subtract (n_fft 4096,
+  dim_f 2048, compensate 1.05) but is trained to KEEP backing vocals
+  in the instrumental -- user heard lyrics still audible with it
+  (2026-12-25), so it is only a fallback now.
+Env MDX_NFFT/MDX_DIMF/DISCOTECA_STRIP_COMPENSATE/DISCOTECA_STRIP_DIRECT
+override the profile.
+"""
 import os, sys, time, subprocess
 import numpy as np
 import onnxruntime as ort
@@ -19,10 +31,28 @@ def _env_float(name, default, lo, hi):
     # passed valid_audio and got cached; Rust stripper validates likewise.
     return v if lo < v < hi else default
 
-N_FFT = _env_int("MDX_NFFT", 4096, 512, 16384)
+N_FFT = 4096
 HOP = 1024
-DIM_F = _env_int("MDX_DIMF", 2048, 16, N_FFT // 2 + 1)
+DIM_F = 2048
 DIM_T = 256
+DIRECT = False          # model predicts instrumental (not vocals)
+COMPENSATE = 1.05
+
+def _profile(model_path):
+    """Set globals from the model filename; env overrides win."""
+    global N_FFT, DIM_F, DIRECT, COMPENSATE
+    name = os.path.basename(model_path or "").lower()
+    if "inst_hq_3" in name or "inst-hq-3" in name:
+        N_FFT, DIM_F, DIRECT, COMPENSATE = 6144, 3072, True, 1.022
+    elif "kara" in name:
+        N_FFT, DIM_F, DIRECT, COMPENSATE = 4096, 2048, False, 1.05
+    N_FFT = _env_int("MDX_NFFT", N_FFT, 512, 16384)
+    DIM_F = _env_int("MDX_DIMF", DIM_F, 16, N_FFT // 2 + 1)
+    if os.environ.get("DISCOTECA_STRIP_DIRECT") in ("0", "1"):
+        DIRECT = os.environ["DISCOTECA_STRIP_DIRECT"] == "1"
+    COMPENSATE = _env_float("DISCOTECA_STRIP_COMPENSATE", COMPENSATE, 0.5, 1.5)
+    print("model profile n_fft=%d dim_f=%d direct=%s compensate=%.3f"
+          % (N_FFT, DIM_F, DIRECT, COMPENSATE), flush=True)
 
 def load_wav(path):
     raw = subprocess.check_output(["ffmpeg", "-v", "error", "-i", path,
@@ -78,6 +108,7 @@ def istft(spec, length):
     return out[:, pad:pad + length]
 
 def main(inp, model, outp):
+    _profile(model)
     t0 = time.time(); audio = load_wav(inp); length = audio.shape[1]
     if length == 0:
         raise SystemExit("no audio decoded")
@@ -151,7 +182,10 @@ def main(inp, model, outp):
         y = sess.run(None, {input_name: x})[0][0]
         est[0].real = y[0]; est[0].imag = y[1]
         est[1].real = y[2]; est[1].imag = y[3]
-        est[:, :3] = 0  # predicted sub-bass must not cancel kick/bass
+        if DIRECT:
+            est[:, :3] = chunk[:, :3]  # keep original sub-bass/kick
+        else:
+            est[:, :3] = 0  # predicted sub-bass must not cancel kick/bass
         est *= w
         result[:, :DIM_F, s:s + n] += est[:, :, :n]
         weight[s:s + n] += w[:n]
@@ -159,12 +193,13 @@ def main(inp, model, outp):
     del spec, sess
     result[:, :DIM_F] /= np.maximum(weight, 1e-8)
     result[:, DIM_F:] = 0
-    compensate = _env_float("DISCOTECA_STRIP_COMPENSATE", 1.05, 0.5, 1.5)
-    # In-place residual: audio - compensate*vocals without two full copies.
-    voc = istft(result, length); del result
-    voc *= compensate
-    audio -= voc; del voc
-    wav = audio
+    pred = istft(result, length); del result
+    pred *= COMPENSATE
+    if DIRECT:
+        wav = pred  # model already predicted the instrumental
+    else:
+        audio -= pred; del pred
+        wav = audio
     np.nan_to_num(wav, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
     peak = float(np.max(np.abs(wav))) if wav.size else 0.0
     # Segment strips disable peak-scaling: per-segment gain would make

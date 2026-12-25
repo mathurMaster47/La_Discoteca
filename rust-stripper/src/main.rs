@@ -5,20 +5,23 @@ use ort::{session::{builder::GraphOptimizationLevel, Session}, value::Tensor};
 use rustfft::{num_complex::Complex, FftPlanner};
 use std::io::{Read, Write};
 
-const N_FFT: usize = 4096;
 const HOP: usize = 1024;
-const DIM_F: usize = 2048;
 const DIM_T: usize = 256;
-const BINS: usize = N_FFT / 2 + 1;
+// Model profile via env (server sets it): Inst_HQ_3 = 6144/3072 direct
+// instrumental; KARA = 4096/2048 vocal-subtract (keeps backing vocals).
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let model = std::env::args().nth(1).expect("usage: discoteca-strip <model.onnx>");
     let env_usize = |k: &str, d: usize| std::env::var(k).ok()
         .and_then(|v| v.parse::<usize>().ok()).filter(|&v| v > 0).unwrap_or(d);
+    let n_fft = env_usize("MDX_NFFT", 4096).clamp(512, 16384);
+    let dim_f = env_usize("MDX_DIMF", 2048).clamp(16, n_fft / 2 + 1);
+    let direct = std::env::var("DISCOTECA_STRIP_DIRECT").map(|v| v == "1").unwrap_or(false);
+    let bins = n_fft / 2 + 1;
     let threads = env_usize("DISCOTECA_STRIP_THREADS", 4).min(16);
     let max_gap = env_usize("DISCOTECA_STRIP_STEP", 248).clamp(64, DIM_T);
     let compensate: f32 = std::env::var("DISCOTECA_STRIP_COMPENSATE").ok()
-        .and_then(|v| v.parse().ok()).filter(|v: &f32| *v > 0.5 && *v < 1.5).unwrap_or(1.05);
+        .and_then(|v| v.parse().ok()).filter(|v: &f32| *v > 0.5 && *v < 1.5).unwrap_or(if direct { 1.022 } else { 1.05 });
     let mut raw = Vec::new();
     std::io::stdin().read_to_end(&mut raw)?;
     let n = raw.len() / 8;
@@ -33,22 +36,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     drop(raw); // 63MB/3min: do not hold it through inference
-    let win: Vec<f32> = (0..N_FFT)
-        .map(|i| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / (N_FFT - 1) as f32).cos())
+    let win: Vec<f32> = (0..n_fft)
+        .map(|i| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / (n_fft - 1) as f32).cos())
         .collect();
-    let pad = N_FFT / 2;
+    let pad = n_fft / 2;
     let frames = 1 + n / HOP;
     // spec[ch][bin][frame]
     let mut planner = FftPlanner::<f32>::new();
-    let fft = planner.plan_fft_forward(N_FFT);
-    let ifft = planner.plan_fft_inverse(N_FFT);
-    let mut spec = vec![vec![vec![Complex::new(0f32, 0f32); frames]; BINS]; 2];
+    let fft = planner.plan_fft_forward(n_fft);
+    let ifft = planner.plan_fft_inverse(n_fft);
+    let mut spec = vec![vec![vec![Complex::new(0f32, 0f32); frames]; bins]; 2];
     // One reused FFT buffer: was a fresh 32KB Vec collect per frame
     // (~15k allocations per 3min song, both directions).
-    let mut buf = vec![Complex::new(0f32, 0f32); N_FFT];
+    let mut buf = vec![Complex::new(0f32, 0f32); n_fft];
     for ch in 0..2 {
         for f in 0..frames {
-            for i in 0..N_FFT {
+            for i in 0..n_fft {
                 let idx = f * HOP + i;
                 let s = if idx < pad {
                     audio[ch][(pad - idx).min(n - 1)]
@@ -63,7 +66,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 buf[i] = Complex::new(s * win[i], 0.0);
             }
             fft.process(&mut buf);
-            for b in 0..BINS {
+            for b in 0..bins {
                 spec[ch][b][f] = buf[b];
             }
         }
@@ -81,9 +84,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_inter_threads(1)?
         .commit_from_file(model)?;
     // No full clone: model bins start at zero, only Nyquist bin is kept.
-    let mut result = vec![vec![vec![Complex::new(0f32, 0f32); frames]; BINS]; 2];
+    let mut result = vec![vec![vec![Complex::new(0f32, 0f32); frames]; bins]; 2];
     for ch in 0..2 {
-        for f in 0..frames { result[ch][BINS - 1][f] = spec[ch][BINS - 1][f]; }
+        for f in 0..frames { result[ch][bins - 1][f] = spec[ch][bins - 1][f]; }
     }
     let mut weight = vec![0f32; frames];
     // Evenly spaced starts: no near-duplicate tail chunk, overlap spread
@@ -100,10 +103,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let w: Vec<f32> = (0..DIM_T)
         .map(|i| 0.1 + 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / (DIM_T - 1) as f32).cos())
         .collect();
-    let mut x = vec![0f32; 4*DIM_F*DIM_T];
+    let mut x = vec![0f32; 4*dim_f*DIM_T];
     for &s in &starts {
-        let idx = |c:usize,b:usize,t:usize| (c*DIM_F+b)*DIM_T+t;
-        for b in 0..DIM_F {
+        let idx = |c:usize,b:usize,t:usize| (c*dim_f+b)*DIM_T+t;
+        for b in 0..dim_f {
             for t in 0..DIM_T {
                 if s + t < frames {
                     x[idx(0,b,t)] = spec[0][b][s + t].re;
@@ -120,13 +123,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        let outputs = session.run(ort::inputs![Tensor::from_array(([1usize,4,DIM_F,DIM_T], x.clone()))?])?;
+        let outputs = session.run(ort::inputs![Tensor::from_array(([1usize,4,dim_f,DIM_T], x.clone()))?])?;
         let (_shape, y) = outputs[0].try_extract_tensor::<f32>()?;
-        if y.len() < 4 * DIM_F * DIM_T {
+        if y.len() < 4 * dim_f * DIM_T {
             return Err(format!("model output too small: {} values", y.len()).into());
         }
-        // Skip first 3 bins (~<32Hz): predicted sub-bass must not cancel kick.
-        for b in 3..DIM_F {
+        // Sub-bass: direct model keeps original bins 0-2 (kick/bass);
+        // vocal model zeroes them so prediction cannot cancel kick.
+        if direct {
+            for b in 0..3.min(dim_f) {
+                for t in 0..DIM_T {
+                    if s + t < frames {
+                        result[0][b][s + t] += spec[0][b][s + t] * w[t];
+                        result[1][b][s + t] += spec[1][b][s + t] * w[t];
+                    }
+                }
+            }
+        }
+        for b in 3..dim_f {
             for t in 0..DIM_T {
                 if s + t < frames {
                     result[0][b][s + t] += Complex::new(y[idx(0,b,t)], y[idx(1,b,t)]) * w[t];
@@ -145,40 +159,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     drop(x);
     drop(session);
     for ch in 0..2 {
-        for b in 0..DIM_F {
+        for b in 0..dim_f {
             for f in 0..frames {
                 result[ch][b][f] /= weight[f].max(1e-8);
             }
         }
     }
-    let total = N_FFT + HOP * (frames - 1);
+    let total = n_fft + HOP * (frames - 1);
     let mut out = vec![vec![0f32; total]; 2];
     let mut norm = vec![0f32; total];
     for f in 0..frames {
-        for i in 0..N_FFT {
+        for i in 0..n_fft {
             norm[f * HOP + i] += win[i] * win[i];
         }
     }
     for ch in 0..2 {
         for f in 0..frames {
-            for b in 0..N_FFT {
-                buf[b] = if b < BINS {
+            for b in 0..n_fft {
+                buf[b] = if b < bins {
                     result[ch][b][f]
                 } else {
-                    result[ch][N_FFT - b][f].conj()
+                    result[ch][n_fft - b][f].conj()
                 };
             }
             ifft.process(&mut buf);
-            for i in 0..N_FFT {
-                out[ch][f * HOP + i] += buf[i].re / N_FFT as f32 * win[i];
+            for i in 0..n_fft {
+                out[ch][f * HOP + i] += buf[i].re / n_fft as f32 * win[i];
             }
         }
     }
     let mut peak = 0f32;
     for ch in 0..2 {
         for i in 0..n {
-            let v = audio[ch][i]
-                - compensate * out[ch][pad + i] / norm[pad + i].max(1e-8);
+            let pred = compensate * out[ch][pad + i] / norm[pad + i].max(1e-8);
+            let v = if direct { pred } else { audio[ch][i] - pred };
             out[ch][pad + i] = if v.is_finite() { v } else { 0.0 };
             peak = peak.max(out[ch][pad + i].abs());
         }

@@ -37,7 +37,7 @@ if not 1 <= PORT <= 65535:
     # PORT=0 binds a random ephemeral port while start.sh/Funnel wait on the
     # configured one; >65535 died later with a bare OverflowError.
     _fatal_env("PORT=%d" % PORT, "is not a usable port (1-65535)")
-VERSION = "1.4.7"
+VERSION = "1.5.0"
 STARTED_AT = time.time()
 PIN = os.environ.get("LA_DISCOTECA_PIN", "").strip()
 def _env_gb(name, default):
@@ -313,6 +313,8 @@ def deps():
     d["whisper"] = _module("whisper")
     d["ffmpeg"] = bool(shutil.which("ffmpeg"))
     d["ffprobe"] = bool(shutil.which("ffprobe"))
+    d["music_ai"] = bool(os.environ.get("MUSIC_AI_API_KEY", "").strip())
+    d["stemsplit"] = bool(os.environ.get("STEMSPLIT_API_KEY", "").strip())
     return d
 
 def _module(name):
@@ -1869,14 +1871,22 @@ def _instrumental_file(folder):
     return None
 
 def _mdx_model():
+    # KARA is the fast local fallback (~1.5x realtime on the N100) but
+    # keeps backing vocals by design, so lyrics stayed audible (user
+    # test 2026-12-25). Inst_HQ_3 removes lead+backing but benchmarked
+    # 156s per 20s clip locally -- unusable; it stays available via
+    # LA_DISCOTECA_MDX_MODEL for quality-over-speed. The Music.AI API
+    # (below) is the quality+speed path when a key is configured.
     for cand in [os.environ.get("LA_DISCOTECA_MDX_MODEL"),
                  str(ROOT.parent / "models" / "UVR_MDXNET_KARA.onnx"),
-                 str(Path.home() / ".local/share/la-discoteca/UVR_MDXNET_KARA.onnx")]:
+                 str(Path.home() / ".local/share/la-discoteca/UVR_MDXNET_KARA.onnx"),
+                 str(ROOT.parent / "models" / "UVR-MDX-NET-Inst_HQ_3.onnx"),
+                 str(Path.home() / ".local/share/la-discoteca/UVR-MDX-NET-Inst_HQ_3.onnx")]:
         if cand and Path(cand).is_file():
             return Path(cand)
     return None
 
-STRIP_STAMP_VERSION = 2  # bump when stripper params/model handling change
+STRIP_STAMP_VERSION = 3  # bump when stripper params/model handling change
 
 def _strip_stamp():
     model = _mdx_model()
@@ -1886,8 +1896,10 @@ def _strip_stamp():
     except OSError:
         sig = None
     return {"v": STRIP_STAMP_VERSION, "model": sig,
+            "api": bool(os.environ.get("MUSIC_AI_API_KEY", "").strip()
+                        or os.environ.get("STEMSPLIT_API_KEY", "").strip()),
             "step": os.environ.get("DISCOTECA_STRIP_STEP", "248"),
-            "compensate": os.environ.get("DISCOTECA_STRIP_COMPENSATE", "1.05")}
+            "compensate": os.environ.get("DISCOTECA_STRIP_COMPENSATE", "")}
 
 def _write_strip_stamp(folder):
     try: atomic_write(folder / "instrumental.stamp.json", _dumps(_strip_stamp()))
@@ -1905,6 +1917,20 @@ def _instrumental_current(folder):
 
 def _mdx_available():
     return _mdx_model() is not None and bool(shutil.which("ffmpeg"))
+
+
+def _mdx_profile_env(model):
+    """Rust stripper params for the model (python stripper profiles itself)."""
+    name = (model.name if model else "").lower()
+    if "inst_hq_3" in name:
+        return {"MDX_NFFT": "6144", "MDX_DIMF": "3072",
+                "DISCOTECA_STRIP_DIRECT": "1",
+                "DISCOTECA_STRIP_COMPENSATE":
+                    os.environ.get("DISCOTECA_STRIP_COMPENSATE", "1.022")}
+    return {"MDX_NFFT": "4096", "MDX_DIMF": "2048",
+            "DISCOTECA_STRIP_DIRECT": "0",
+            "DISCOTECA_STRIP_COMPENSATE":
+                os.environ.get("DISCOTECA_STRIP_COMPENSATE", "1.05")}
 
 def strip_vocals_mdx(folder, original, duration, cancel_check=None, progress=None,
                      out_name="instrumental.mp3", write_stamp=True, no_peak=False):
@@ -1955,7 +1981,9 @@ def strip_vocals_mdx(folder, original, duration, cancel_check=None, progress=Non
                                 shlex.quote(rust), shlex.quote(str(model)),
                                 shlex.quote(str(raw_in)), shlex.quote(str(raw_out)))],
                             timeout=mdx_timeout, cancel_check=cancel_check,
-                            env_extra={"DISCOTECA_STRIP_NO_PEAK": "1"} if no_peak else None)
+                            env_extra={**_mdx_profile_env(model),
+                                       **({"DISCOTECA_STRIP_NO_PEAK": "1"}
+                                          if no_peak else {})})
                 if r.returncode == 0:
                     r = run(["ffmpeg","-y","-v","error","-f","f32le","-ac","2","-ar","44100",
                              "-i",str(raw_out),"-codec:a","libmp3lame","-b:a","192k",str(tmp)],
@@ -2123,6 +2151,233 @@ def _splice_prog(parts, original, ready_until, target, cancel_check=None):
     tmp.unlink(missing_ok=True)
     return False
 
+
+
+# --- StemSplit cloud stripper (primary: fastest benchmarked) ----------
+# HTDemucs FT on GPU; independent benchmark 2026: ~42s end-to-end for a
+# 4-min song vs LALAL.AI 58s / Moises 75s. 5 free minutes on signup,
+# then pay-as-you-go credits (1 credit = 1s audio; $2/10min-$30/300min
+# at stemsplit.io/pricing, checked 2026-12-25). Key ONLY from
+# STEMSPLIT_API_KEY in ~/.config/la-discoteca.env, never chat/logged.
+# Quality: STEMSPLIT_QUALITY=FAST|BALANCED|BEST (default BALANCED:
+# user wants quick, but not at KARA-style audible-lyrics quality).
+
+def _stemsplit_key():
+    return os.environ.get("STEMSPLIT_API_KEY", "").strip()
+
+def _ss_req(method, url, key, body=None, timeout=60):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method, headers={
+        "Authorization": "Bearer " + key,
+        **({"Content-Type": "application/json"} if data else {})})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8", "replace") or "{}")
+
+def strip_vocals_stemsplit(folder, original, duration, cancel_check=None,
+                           progress=None):
+    key = _stemsplit_key()
+    if not key or ("stemsplit:" + str(folder)) in _API_FAILED:
+        return False
+    base = "https://stemsplit.io/api/v1"
+    started = mono()
+    try:
+        if progress:
+            try: progress(5)
+            except Exception: pass
+        up = _ss_req("POST", base + "/upload", key,
+                     {"filename": Path(original).name})
+        data = Path(original).read_bytes()
+        req = urllib.request.Request(up["uploadUrl"], data=data,
+                                     method="PUT",
+                                     headers={"Content-Type": "audio/mpeg"})
+        with urllib.request.urlopen(req, timeout=300) as r:
+            r.read()
+        if cancel_check and cancel_check():
+            return False
+        quality = (os.environ.get("STEMSPLIT_QUALITY") or "BALANCED").upper()
+        if quality not in ("FAST", "BALANCED", "BEST"):
+            quality = "BALANCED"
+        job = _ss_req("POST", base + "/jobs", key, {
+            "uploadKey": up["uploadKey"], "outputType": "INSTRUMENTAL",
+            "quality": quality, "outputFormat": "MP3"})
+        job_id = job["id"]
+        log("stemsplit job started", job_id, quality)
+        deadline = mono() + max(300, int((duration or 180) * 2) + 180)
+        url = None
+        while mono() < deadline:
+            if cancel_check and cancel_check():
+                return False
+            time.sleep(2)  # poll tight: user wants quick start
+            info = _ss_req("GET", base + "/jobs/" + job_id, key)
+            if progress and isinstance(info.get("progress"), (int, float)):
+                try: progress(min(95, 5 + int(info["progress"] * 0.9)))
+                except Exception: pass
+            status = (info.get("status") or "").upper()
+            if status == "COMPLETED":
+                out = (info.get("outputs") or {}).get("instrumental") or {}
+                url = out.get("url") if isinstance(out, dict) else out
+                break
+            if status in ("FAILED", "ERROR"):
+                raise RuntimeError("stemsplit job failed: %s"
+                                   % str(info.get("errorMessage"))[:120])
+        if not url:
+            raise RuntimeError("stemsplit job timed out / no instrumental")
+        raw = folder / "api_instrumental.raw"
+        req = urllib.request.Request(url, headers={"User-Agent": "LaDiscoteca"})
+        with urllib.request.urlopen(req, timeout=300) as r, \
+                open(raw, "wb") as f:
+            shutil.copyfileobj(r, f, 1024 * 256)
+        tmp = folder / "instrumental.tmp.mp3"
+        enc = run(["ffmpeg", "-y", "-v", "error", "-i", str(raw),
+                   "-codec:a", "libmp3lame", "-b:a", "192k", str(tmp)],
+                  timeout=180, cancel_check=cancel_check)
+        raw.unlink(missing_ok=True)
+        if enc.returncode != 0 or not valid_audio(tmp) or (
+                duration and ffprobe_available()
+                and not duration_close(probed_duration_cached(tmp), duration)):
+            tmp.unlink(missing_ok=True)
+            raise RuntimeError("stemsplit download invalid")
+        tmp.replace(folder / "instrumental.mp3")
+        Path(str(tmp) + ".ok").unlink(missing_ok=True)
+        _write_strip_stamp(folder)
+        (folder / "instrumental.failed.json").unlink(missing_ok=True)
+        log("stemsplit strip done in %.0fs" % (mono() - started), folder.name)
+        if progress:
+            try: progress(100)
+            except Exception: pass
+        return True
+    except Exception as e:
+        log("stemsplit strip failed, falling back:", str(e)[:200])
+        _API_FAILED.add("stemsplit:" + str(folder))
+        return False
+
+def strip_vocals_cloud(folder, original, duration, cancel_check=None,
+                       progress=None):
+    """Fastest first: StemSplit, then Music.AI, then local (caller)."""
+    if _stemsplit_key() and strip_vocals_stemsplit(
+            folder, original, duration, cancel_check, progress):
+        return True
+    if _music_ai_key() and strip_vocals_api(
+            folder, original, duration, cancel_check, progress):
+        return True
+    return False
+
+# --- Music.AI (Moises API) cloud stripper -------------------------------
+# User chose a third-party API 2026-12-25: local MDX took ~4 min and
+# backing vocals stayed audible. Music.AI pay-as-you-go, instrumental
+# stem listed $0.05/min (music.ai/pricing, checked 2026-12-25); the
+# vocals+accompaniment workflow may bill both stems. Key comes ONLY
+# from MUSIC_AI_API_KEY in ~/.config/la-discoteca.env (chmod 600),
+# never chat, never logged. Any API failure falls back to local MDX.
+_API_FAILED = set()  # "provider:folder" already failed this run
+
+def _music_ai_key():
+    return os.environ.get("MUSIC_AI_API_KEY", "").strip()
+
+def _api_req(method, url, key, body=None, timeout=60):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method, headers={
+        "Authorization": key,
+        **({"Content-Type": "application/json"} if data else {})})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8", "replace") or "{}")
+
+def strip_vocals_api(folder, original, duration, cancel_check=None,
+                     progress=None):
+    """Upload -> Music.AI job -> download accompaniment. True on success."""
+    key = _music_ai_key()
+    if not key or ("musicai:" + str(folder)) in _API_FAILED:
+        return False
+    workflow = os.environ.get("MUSIC_AI_WORKFLOW",
+                              "music-ai/stems-vocals-accompaniment")
+    started = mono()
+    try:
+        if progress:
+            try: progress(5)
+            except Exception: pass
+        up = _api_req("GET", "https://api.music.ai/v1/upload", key)
+        upload_url, download_url = up["uploadUrl"], up["downloadUrl"]
+        # Signed-URL PUT of the raw file (no auth header on storage URL).
+        data = Path(original).read_bytes()
+        req = urllib.request.Request(upload_url, data=data, method="PUT")
+        with urllib.request.urlopen(req, timeout=300) as r:
+            r.read()
+        if cancel_check and cancel_check():
+            return False
+        job = _api_req("POST", "https://api.music.ai/v1/job", key, {
+            "name": "la-discoteca-%s" % folder.name,
+            "workflow": workflow,
+            "params": {"inputUrl": download_url}})
+        job_id = job["id"]
+        log("music.ai job started", job_id)
+        deadline = mono() + max(300, int((duration or 180) * 2) + 180)
+        result = None
+        while mono() < deadline:
+            if cancel_check and cancel_check():
+                try:
+                    _api_req("DELETE",
+                             "https://api.music.ai/v1/job/" + job_id, key)
+                except Exception:
+                    pass
+                return False
+            time.sleep(4)
+            info = _api_req("GET", "https://api.music.ai/v1/job/" + job_id,
+                            key)
+            status = info.get("status")
+            if progress:
+                try: progress(min(90, 10 + int((mono() - started) / 2)))
+                except Exception: pass
+            if status == "SUCCEEDED":
+                result = info.get("result") or {}
+                break
+            if status == "FAILED":
+                raise RuntimeError("music.ai job failed: %s"
+                                   % (info.get("error") or {}).get("code"))
+        if not result:
+            raise RuntimeError("music.ai job timed out")
+        url = None
+        for k in ("accompaniments", "accompaniment", "instrumental",
+                  "instruments", "other", "no_vocals"):
+            if isinstance(result.get(k), str) and result[k].startswith("http"):
+                url = result[k]; break
+        if not url:  # last resort: any result URL that is not the vocals
+            for k, v in result.items():
+                if "vocal" not in k.lower() and isinstance(v, str) \
+                        and v.startswith("http"):
+                    url = v; break
+        if not url:
+            raise RuntimeError("music.ai result has no accompaniment: %s"
+                               % sorted(result))
+        raw = folder / "api_instrumental.raw"
+        req = urllib.request.Request(url, headers={"User-Agent": "LaDiscoteca"})
+        with urllib.request.urlopen(req, timeout=300) as r, \
+                open(raw, "wb") as f:
+            shutil.copyfileobj(r, f, 1024 * 256)
+        tmp = folder / "instrumental.tmp.mp3"
+        enc = run(["ffmpeg", "-y", "-v", "error", "-i", str(raw),
+                   "-codec:a", "libmp3lame", "-b:a", "192k", str(tmp)],
+                  timeout=180, cancel_check=cancel_check)
+        raw.unlink(missing_ok=True)
+        if enc.returncode != 0 or not valid_audio(tmp) or (
+                duration and ffprobe_available()
+                and not duration_close(probed_duration_cached(tmp), duration)):
+            tmp.unlink(missing_ok=True)
+            raise RuntimeError("music.ai download invalid")
+        tmp.replace(folder / "instrumental.mp3")
+        Path(str(tmp) + ".ok").unlink(missing_ok=True)
+        _write_strip_stamp(folder)
+        (folder / "instrumental.failed.json").unlink(missing_ok=True)
+        log("music.ai strip done in %.0fs" % (mono() - started), folder.name)
+        if progress:
+            try: progress(100)
+            except Exception: pass
+        return True
+    except Exception as e:
+        # Never log the key: exception text from urllib has no headers.
+        log("music.ai strip failed, falling back to local:", str(e)[:200])
+        _API_FAILED.add("musicai:" + str(folder))
+        return False
+
 def strip_vocals_progressive(folder, sid, instance, original, duration,
                              cancel_check=None, progress=None):
     """Segment MDX strip with progressive start. Returns True only when
@@ -2130,6 +2385,9 @@ def strip_vocals_progressive(folder, sid, instance, original, duration,
     Any segment failure after the first returns False and the caller
     swaps back to the original at the current position (never silence,
     never a queue advance at a segment boundary)."""
+    if strip_vocals_cloud(folder, original, duration,
+                          cancel_check, progress):
+        return True
     if not _mdx_available() or not duration \
             or duration < PROGRESSIVE_MIN_S or duration > 900:
         return strip_vocals(folder, original, duration, cancel_check, progress)
@@ -2277,6 +2535,9 @@ def strip_vocals(folder, original, duration, cancel_check=None, progress=None):
     if free_mb is not None and free_mb < (duration or 180) * 0.75 + 100:
         log("strip skipped: only %dMB disk free" % free_mb)
         return False
+    if strip_vocals_cloud(folder, original, duration,
+                          cancel_check, progress):
+        return True
     if strip_vocals_mdx(folder, original, duration, cancel_check, progress):
         return True
     if cancel_check and cancel_check():
