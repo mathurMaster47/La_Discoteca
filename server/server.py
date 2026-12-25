@@ -37,7 +37,7 @@ if not 1 <= PORT <= 65535:
     # PORT=0 binds a random ephemeral port while start.sh/Funnel wait on the
     # configured one; >65535 died later with a bare OverflowError.
     _fatal_env("PORT=%d" % PORT, "is not a usable port (1-65535)")
-VERSION = "1.6.7"
+VERSION = "1.6.11"
 STARTED_AT = time.time()
 PIN = os.environ.get("LA_DISCOTECA_PIN", "").strip()
 def _env_gb(name, default):
@@ -964,18 +964,42 @@ def parse_lrc(lrc):
                 lines.append({"time": t, "text": text[:500]})
     return sorted(lines, key=lambda l: l["time"])[:1000]
 
+_PACKAGING_SEG = re.compile(
+    r'(?i)\b(official|lyrics?|video|audio|hd|4k|visualiser|visualizer|mv|'
+    r'full song|karaoke|instrumental|backing track|on screen|trending|'
+    r'new .{0,30}song|.{0,30}song 20\d\d|dance song|bollywood|'
+    r'(hindi|punjabi|tamil|telugu|bengali|marathi|gujarati|kannada|'
+    r'malayalam|urdu) song)\b')
 def clean_title(title):
-    """YouTube titles defeat LRCLIB exact match: 'Song (Official Video) |
-    Artist'. Strip packaging only, for the lyrics query (display unchanged)."""
+    """YouTube titles defeat LRCLIB: 'Jhumka Patola 💃🔥 | New Bollywood
+    Dance Song | Trending Hindi Song 2026' searched with the channel
+    name returned nothing, while 'Jhumka Patola' alone hits. Strip
+    emoji, hashtags and packaging segments; display unchanged."""
+    t = title or ''
+    t = re.sub(r'#\S+', ' ', t)
+    t = ''.join(c for c in t
+                if unicodedata.category(c) not in ('So', 'Sk', 'Cs'))
     t = re.sub(r'[\(\[][^\)\]]*(official|lyrics?|video|audio|hd|4k|visualiser|visualizer|mv|full song|karaoke|instrumental|backing track|on screen)[^\)\]]*[\)\]]',
-               '', title or '', flags=re.I)
-    t = t.split('|')[0]
+               '', t, flags=re.I)
+    segs = [s.strip(' -') for s in t.split('|') if s.strip(' -')]
+    keep = [s for s in segs if not _PACKAGING_SEG.search(s)]
+    t = (keep or segs or [t])[0]
     t = re.sub(r'\b(with|w/)\s+lyrics?\b.*$', '', t, flags=re.I)
     t = re.sub(r'\b(karaoke|instrumental)\s+(version|track)?\b.*$', '', t, flags=re.I)
-    return re.sub(r'\s+', ' ', t).strip(' -') or (title or '')
+    t = re.sub(r'\s+', ' ', t).strip(' -')
+    return t or re.sub(r'\s+', ' ', title or '').strip()
 
 def clean_artist(artist):
     return re.sub(r'\s*-\s*Topic$', '', artist or '').strip()
+
+def _is_packaging_artist(artist):
+    """Channel names that are not the singer: 'Barsati Studio' as artist
+    poisoned the LRCLIB query for a Himesh Reshammiya song."""
+    return bool(re.search(
+        r'(?i)\b(studio|records|music|official|topic|karaoke|lyrics|'
+        r'entertainment|productions?|channel|vevo|t-?series|zeemusic|'
+        r'saregama|shemaroo|tips|yrf|eros|sony|warner|universal)\b',
+        artist or ''))
 
 def pick_lrclib(results, title="", artist="", duration=0):
     """Search fallback used to take the first synced hit even if it was a
@@ -986,54 +1010,80 @@ def pick_lrclib(results, title="", artist="", duration=0):
     if not cands:
         return None
     duration = _clamp_duration(duration)
-    def _tokens(x): return set(re.findall(r'[a-z0-9]+', (x or '').lower()))
-    want = _tokens(title) | _tokens(artist)
+    def _tokens(x): return set(re.findall(r'[^\W_]+', (x or '').lower()))
+    # Title match is what counts; the channel ("Barsati Studio") is not
+    # the artist and must not dilute the overlap for the real singer.
+    want_t, want_a = _tokens(title), _tokens(artist)
+    def overlap(r):
+        got_t = _tokens(r.get("trackName"))
+        return len(want_t & got_t) / max(1, len(want_t)) if want_t else 0
     def score(r):
         rd = _clamp_duration(r.get("duration"))
         diff = abs(rd - duration) if duration and rd else 9999
-        got = _tokens(r.get("trackName")) | _tokens(r.get("artistName"))
-        overlap = len(want & got) / max(1, len(want)) if want else 0
-        return (0 if overlap >= 0.5 else 1, 0 if r.get("syncedLyrics") else 1, diff)
+        artist_hit = bool(want_a & _tokens(r.get("artistName")))
+        return (0 if overlap(r) >= 0.5 else 1,
+                0 if artist_hit else 1,
+                0 if r.get("syncedLyrics") else 1, diff)
     cands.sort(key=score)
     best = cands[0]
-    # A synced version minutes longer/shorter is worse than plain lyrics --
-    # but plain lyrics for a different song are worse still, so only fall
-    # back to a plain candidate that matches the title/artist as well.
+    if want_t and overlap(best) < 0.5:
+        return None  # search noise: a different song's lyrics are worse
+    # A synced version minutes longer/shorter is worse than plain lyrics
+    # (Jhumka Patola: 286s LRCLIB vs 190s upload, timings ~15s out) --
+    # but plain lyrics for a different song are worse still, so only
+    # fall back to a plain candidate that matches the title as well.
     if duration and best.get("syncedLyrics") and _clamp_duration(best.get("duration")) \
             and abs(_clamp_duration(best.get("duration")) - duration) > 60:
-        def overlap(r):
-            got = _tokens(r.get("trackName")) | _tokens(r.get("artistName"))
-            return len(want & got) / max(1, len(want)) if want else 0
         plain = [r for r in cands if r.get("plainLyrics")
-                 and (not want or overlap(r) >= 0.5)]
+                 and (not want_t or overlap(r) >= 0.5)]
         if plain:
-            return plain[0]
+            # Same record usually carries both; builder prefers synced,
+            # so strip it or the mistimed synced lines win anyway.
+            out = dict(plain[0]); out["syncedLyrics"] = ""
+            return out
     return best
 
-def fetch_lrclib(title, artist="", duration=0, cancel_check=None):
+def _fetch_lrclib_variants(title, artist="", duration=0, cancel_check=None):
     headers = {"User-Agent": "LaDiscoteca/1.0 (personal karaoke)"}
     def get(url):
         req = urllib.request.Request(url, headers=headers)
         with urllib.request.urlopen(req, timeout=12) as r:
             # Cap the read: a broken/hostile endpoint must not OOM the server.
             return json.loads(r.read(2 * 1024 * 1024).decode("utf-8", "replace"))
-    title, artist = clean_title(_truncate(title, TITLE_MAX)), clean_artist(_truncate(artist, ARTIST_MAX))
+    raw_title = _truncate(title, TITLE_MAX)
+    title, artist = clean_title(raw_title), clean_artist(_truncate(artist, ARTIST_MAX))
     duration = _clamp_duration(duration)
+    # "Gulabi Aankhen | Sanam": the second segment is the distinguishing
+    # cover artist, not packaging. clean_title keeps only the song, so
+    # add segment pairs or the Sanam version matches the original.
+    _segs = [clean_title(seg) for seg in raw_title.split('|')]
+    _segs = [seg for seg in _segs if seg and not _PACKAGING_SEG.search(seg)][:3]
     # Karaoke uploads flip title order both ways: "Ed Sheeran - Sapphire"
     # and "Sapphire - Ed Sheeran", channel is packaging either way.
     # Guessing one order missed lyrics; try both, synced wins.
     pairs = [(title, artist)]
     if " - " in title:
         pre, post = title.split(" - ", 1)
-        packaging = not artist or re.search(r'(?i)karaoke|lyrics|official|topic|records|music$', artist)
+        packaging = not artist or _is_packaging_artist(artist)
         if packaging:
             pairs = [(post.strip(), pre.strip()), (pre.strip(), post.strip())]
         elif artist.lower() in pre.lower():
             pairs = [(post.strip(), artist)]
         elif artist.lower() in post.lower():
             pairs = [(pre.strip(), artist)]
+    # Channel-as-artist variants poison the query; always also try the
+    # clean title alone (Jhumka Patola: only the title-only search hits).
+    for _i, _t in enumerate(_segs):
+        for _j, _a in enumerate(_segs):
+            if _i != _j and (_t, _a) not in pairs:
+                pairs.append((_t, _a))
+    for t, a in list(pairs):
+        if a and (t, "") not in pairs:
+            pairs.append((t, ""))
     exact_plain = None
     for t, a in pairs:
+        if not a:
+            continue  # /api/get needs an artist; title-only uses search
         if cancel_check and cancel_check():
             return exact_plain  # skipped: do not hold LYRICS_LOCK for minutes
         try:
@@ -1042,24 +1092,138 @@ def fetch_lrclib(title, artist="", duration=0, cancel_check=None):
             data = get("https://lrclib.net/api/get?" + q)
             if isinstance(data, dict) and isinstance(data.get("syncedLyrics"), str) \
                     and data["syncedLyrics"].strip():
-                return data
+                # Exact hit but a very different length is a different
+                # edit: synced timings would be wrong, prefer plain.
+                rd = _clamp_duration(data.get("duration"))
+                if not (duration and rd and abs(rd - duration) > 60):
+                    return data
             if exact_plain is None and isinstance(data, dict) and isinstance(
                     data.get("plainLyrics"), str) and data["plainLyrics"].strip():
-                exact_plain = data
+                exact_plain = dict(data)
+                rd = _clamp_duration(data.get("duration"))
+                if duration and rd and abs(rd - duration) > 60:
+                    exact_plain["syncedLyrics"] = "" 
         except Exception:
             pass
+    seen_q = set()
     for t, a in pairs:
-        if cancel_check and cancel_check():
-            return exact_plain
-        try:
-            q = urllib.parse.urlencode({"q": (a + " " + t).strip()})
-            hit = pick_lrclib(get("https://lrclib.net/api/search?" + q), t, a, duration)
-            if hit and hit.get("syncedLyrics"):
-                return hit
-            exact_plain = exact_plain or hit
-        except Exception:
-            pass
+        for params in ({"q": (a + " " + t).strip()}, {"q": t},
+                       {"track_name": t}):
+            key = tuple(sorted(params.items()))
+            if key in seen_q or not list(params.values())[0]:
+                continue
+            seen_q.add(key)
+            if cancel_check and cancel_check():
+                return exact_plain
+            try:
+                q = urllib.parse.urlencode(params)
+                hit = pick_lrclib(get("https://lrclib.net/api/search?" + q),
+                                  t, a, duration)
+                if hit and hit.get("syncedLyrics"):
+                    rd = _clamp_duration(hit.get("duration"))
+                    if not (duration and rd and abs(rd - duration) > 60):
+                        return hit
+                    exact_plain = exact_plain or hit
+                else:
+                    exact_plain = exact_plain or hit
+            except Exception:
+                pass
     return exact_plain
+
+_groq_title_cache = {}
+def groq_clean_title(title, artist=""):
+    """Groq AI title cleaning: deterministic stripping cannot know that
+    'Barsati Studio' is a channel, not the singer, or which segment of a
+    packaged YouTube title is the song. Ask a small Groq model to extract
+    {title, artist, language}; used only when deterministic LRCLIB
+    variants miss, so it costs nothing on songs that already match.
+    Key only from GROQ_API_KEY env, never logged. Returns dict or None."""
+    key = _groq_key()
+    if not key or not (title or "").strip():
+        return None
+    cache_key = (title, artist)
+    if cache_key in _groq_title_cache:
+        return _groq_title_cache[cache_key]
+    result = None
+    try:
+        model = (os.environ.get("GROQ_CHAT_MODEL", "").strip()
+                 or "openai/gpt-oss-20b")
+        base = {
+            "model": model, "temperature": 0, "max_tokens": 1500,
+            "messages": [
+                {"role": "system", "content":
+                 "Extract the real song title and original artist from a "
+                 "YouTube video title and channel name. Remove packaging: "
+                 "emoji, hashtags, years, 'official video', 'lyrics', "
+                 "'trending', 'new song', genre/language labels, and "
+                 "channel/studio names that are not the singer. A named "
+                 "cover/remix/version performer is distinguishing and "
+                 "must be kept as artist (e.g. 'Gulabi Aankhen - Sanam' "
+                 "-> title 'Gulabi Aankhen', artist 'Sanam', not the "
+                 "original singer). Never strip a named author or "
+                 "performer. If the artist is not stated or you are "
+                 "unsure, use empty string. Do not invent a different "
+                 "song. Reply JSON "
+                 "only: {\"title\": str, \"artist\": str, "
+                 "\"language\": ISO 639-1 code or empty}"},
+                {"role": "user", "content":
+                 "YouTube title: %s\nChannel: %s"
+                 % (_truncate(title, TITLE_MAX),
+                    _truncate(artist, ARTIST_MAX))},
+            ]}
+        content = None
+        # JSON mode on the reasoning model intermittently 400s
+        # (json_validate_failed); retry once without it and parse the
+        # JSON object out of the reply text.
+        for extra in ({"response_format": {"type": "json_object"}}, {}):
+            req = urllib.request.Request(
+                "https://api.groq.com/openai/v1/chat/completions",
+                data=json.dumps({**base, **extra}).encode(), method="POST",
+                headers={"Authorization": "Bearer " + key,
+                         "Content-Type": "application/json",
+                         "User-Agent": "LaDiscoteca"})
+            try:
+                with urllib.request.urlopen(req, timeout=20) as r:
+                    data = json.loads(r.read(65536).decode("utf-8", "replace"))
+                content = data["choices"][0]["message"]["content"]
+                break
+            except urllib.error.HTTPError as e:
+                if e.code != 400 or not extra:
+                    raise
+        m = re.search(r'\{.*\}', content or "", re.S)
+        parsed = json.loads(m.group(0)) if m else {}
+        t = clean_title(str(parsed.get("title") or ""))[:200]
+        a = clean_artist(str(parsed.get("artist") or ""))[:200]
+        if _is_packaging_artist(a):
+            a = ""
+        lang = str(parsed.get("language") or "").strip().lower()[:5]
+        if lang not in _LANG_PROMPTS and lang != "en":
+            lang = ""  # model sometimes answers "English", not a code
+        if t and "http" not in t.lower():
+            result = {"title": t, "artist": a, "language": lang}
+            log("groq title clean: %r -> %r / %r (%s)"
+                % (title[:80], t, a, lang or "?"))
+    except Exception as e:
+        log("groq title clean failed:", str(e)[:200])
+    if len(_groq_title_cache) > 256:
+        _groq_title_cache.clear()
+    _groq_title_cache[cache_key] = result
+    return result
+
+def fetch_lrclib(title, artist="", duration=0, cancel_check=None):
+    """Deterministic variants first; if they miss, Groq AI cleans the
+    title/artist and the variants run again with the cleaned pair."""
+    rec = _fetch_lrclib_variants(title, artist, duration, cancel_check)
+    if rec or (cancel_check and cancel_check()):
+        return rec
+    cleaned = groq_clean_title(title, artist)
+    if not cleaned:
+        return None
+    if cleaned["title"].lower() == clean_title(title).lower() \
+            and cleaned["artist"].lower() == clean_artist(artist).lower():
+        return None  # AI agreed with deterministic cleaning; already tried
+    return _fetch_lrclib_variants(cleaned["title"], cleaned["artist"],
+                                  duration, cancel_check)
 
 def enrich_lyrics(lines, cancel_check=None):
     texts = [l["text"] for l in lines]
@@ -1070,7 +1234,7 @@ def enrich_lyrics(lines, cancel_check=None):
         l["translation"] = ""
     return lines
 
-def whisper_lines(audio_path, cancel_check=None):
+def whisper_lines(audio_path, cancel_check=None, lang=""):
     """Transcribe in a child process with a hard timeout. In-process
     faster-whisper cannot be killed: a pathological file held LYRICS_LOCK
     (and ~GB RAM) forever, starving every later song's lyrics.
@@ -1096,7 +1260,8 @@ def whisper_lines(audio_path, cancel_check=None):
             " audio=np.fromfile(path,dtype=np.float32)\n"
             " from faster_whisper import WhisperModel\n"
             " m=WhisperModel(model,device='cpu',compute_type='int8',cpu_threads=2)\n"
-            " segs,_=m.transcribe(audio,beam_size=1)\n"
+            " segs,_=m.transcribe(audio,beam_size=1,"
+            "language=(sys.argv[2] or None))\n"
             " for s in segs:\n"
             "  t=(s.text or '').strip()\n"
             "  if t: out.append({'time':float(s.start or 0),'text':t[:500]})\n"
@@ -1105,13 +1270,13 @@ def whisper_lines(audio_path, cancel_check=None):
             " print('faster-whisper failed: %r' % (e,),file=sys.stderr)\n"
             " try:\n"
             "  import whisper\n"
-            "  r=whisper.load_model(model).transcribe(path)\n"
+            "  r=whisper.load_model(model).transcribe(path,language=(sys.argv[2] or None))\n"
             "  out=[{'time':float(s.get('start') or 0),'text':s['text'].strip()[:500]}"
             " for s in (r.get('segments') or [])[:1000]"
             " if isinstance(s,dict) and isinstance(s.get('text'),str) and s['text'].strip()]\n"
             " except Exception as e2: print('whisper failed: %r' % (e2,),file=sys.stderr); out=[]\n"
             "print(json.dumps(out))\n")
-        r = run([sys.executable, "-c", code, str(raw)],
+        r = run([sys.executable, "-c", code, str(raw), lang or ""],
                 timeout=WHISPER_TIMEOUT_S, max_output=4*1024*1024,
                 cancel_check=cancel_check)
         if r.returncode != 0:
@@ -1132,6 +1297,115 @@ def whisper_lines(audio_path, cancel_check=None):
         except Exception: pass
 def _groq_key():
     return os.environ.get("GROQ_API_KEY", "").strip()
+
+# Whisper left to guess writes Hindi/Punjabi sounds in English letters
+# ("Niklae unneke galiyon me..."), which the user rejected: lyrics must
+# be in the original script, transliteration underneath. Detect the
+# language from the title/artist (script first, then packaging keywords
+# like "Hindi Song"/"Bollywood"/"Punjabi"), force it via the API
+# language field, and seed the prompt in that script -- Whisper mirrors
+# the prompt's script. Unknown stays auto-detect.
+_LANG_PROMPTS = {
+    "hi": "हिंदी गीत के बोल, देवनागरी लिपि में लिखे हुए।",
+    "mr": "मराठी गाण्याचे शब्द, देवनागरी लिपीत।",
+    "ne": "नेपाली गीतका शब्दहरू, देवनागरी लिपिमा।",
+    "pa": "ਪੰਜਾਬੀ ਗੀਤ ਦੇ ਬੋਲ, ਗੁਰਮੁਖੀ ਲਿਪੀ ਵਿੱਚ ਲਿਖੇ ਹੋਏ।",
+    "bn": "বাংলা গানের কথা, বাংলা লিপিতে লেখা।",
+    "gu": "ગુજરાતી ગીતના શબ્દો, ગુજરાતી લિપિમાં।",
+    "or": "ଓଡ଼ିଆ ଗୀତର ଶବ୍ଦ, ଓଡ଼ିଆ ଲିପିରେ।",
+    "ta": "தமிழ் பாடல் வரிகள், தமிழ் எழுத்தில்।",
+    "te": "తెలుగు పాట సాహిత్యం, తెలుగు లిపిలో।",
+    "kn": "ಕನ್ನಡ ಹಾಡಿನ ಸಾಹಿತ್ಯ, ಕನ್ನಡ ಲಿಪಿಯಲ್ಲಿ।",
+    "ml": "മലയാളം പാട്ടിന്റെ വരികൾ, മലയാളം ലിപിയിൽ।",
+    "ur": "اردو گانے کے بول، اردو رسم الخط میں لکھے ہوئے۔",
+    "ar": "كلمات أغنية عربية، مكتوبة بالحروف العربية.",
+    "fa": "متن آهنگ فارسی، با خط فارسی نوشته شده است.",
+    "ko": "한국어 노래 가사, 한글로 적혀 있습니다.",
+    "ja": "日本語の歌詞、漢字と仮名で書かれています。",
+    "zh": "中文歌词，用汉字写成。",
+    "ru": "Слова русской песни, написанные кириллицей.",
+    "uk": "Слова української пісні, написані кирилицею.",
+    "el": "Στίχοι ελληνικού τραγουδιού, γραμμένοι στα ελληνικά.",
+    "he": "מילות שיר בעברית, כתובות באותיות עבריות.",
+    "hy": "Հայերեն երգի բառերը, գրված հայերեն տառերով։",
+    "ka": "ქართული სიმღერის ტექსტი, ქართული ასოებით დაწერილი.",
+    "es": "Letra de una canción en español.",
+    "fr": "Paroles d'une chanson en français.",
+    "de": "Liedtext auf Deutsch.",
+    "it": "Testo di una canzone in italiano.",
+    "pt": "Letra de uma música em português.",
+}
+_LANG_KEYWORDS = [
+    (r'\b(hindi|bollywood)\b', "hi"), (r'\bpunjabi\b|\bbhangra\b', "pa"),
+    (r'\bmarathi\b', "mr"), (r'\bnepali\b', "ne"),
+    (r'\b(bengali|bangla)\b', "bn"), (r'\bgujarati\b', "gu"),
+    (r'\b(odia|oriya)\b', "or"), (r'\btamil\b', "ta"),
+    (r'\btelugu\b', "te"), (r'\bkannada\b', "kn"),
+    (r'\bmalayalam\b', "ml"), (r'\burdu\b', "ur"),
+    (r'\b(persian|farsi)\b', "fa"), (r'\barabic\b', "ar"),
+    (r'\bkorean\b|\bk-?pop\b', "ko"), (r'\bjapanese\b', "ja"),
+    (r'\b(chinese|mandarin|cantonese)\b', "zh"),
+    (r'\brussian\b', "ru"), (r'\bukrainian\b', "uk"),
+    (r'\bgreek\b', "el"), (r'\bhebrew\b', "he"),
+    (r'\b(spanish|español)\b', "es"), (r'\b(french|français)\b', "fr"),
+    (r'\b(german|deutsch)\b', "de"), (r'\bitalian\b', "it"),
+    (r'\bportuguese\b', "pt"),
+]
+_SCRIPT_LANGS = [
+    (r'[\u0900-\u097F]', "hi"), (r'[\u0A00-\u0A7F]', "pa"),
+    (r'[\u0980-\u09FF]', "bn"), (r'[\u0A80-\u0AFF]', "gu"),
+    (r'[\u0B00-\u0B7F]', "or"), (r'[\u0B80-\u0BFF]', "ta"),
+    (r'[\u0C00-\u0C7F]', "te"), (r'[\u0C80-\u0CFF]', "kn"),
+    (r'[\u0D00-\u0D7F]', "ml"), (r'[\uAC00-\uD7A3]', "ko"),
+    (r'[\u3040-\u30FF]', "ja"), (r'[\u4E00-\u9FFF]', "zh"),
+    (r'[\u0370-\u03FF]', "el"), (r'[\u0590-\u05FF]', "he"),
+    (r'[\u0530-\u058F]', "hy"), (r'[\u10A0-\u10FF]', "ka"),
+    (r'[\u0400-\u04FF]', "ru"),
+]
+def detect_lyrics_language(title, artist=""):
+    text = "%s %s" % (title or "", artist or "")
+    low = text.lower()
+    # Keywords first for scripts shared by several languages
+    # (Devanagari hi/mr/ne, Arabic ur/ar/fa, Cyrillic ru/uk).
+    for pat, lang in _LANG_KEYWORDS:
+        if re.search(pat, low):
+            return lang
+    for pat, lang in _SCRIPT_LANGS:
+        if re.search(pat, text):
+            return lang
+    if re.search(r'[\u0600-\u06FF]', text):
+        return "ur"  # Arabic script, no keyword: Urdu likeliest here
+    return ""
+
+def _lines_from_words(words):
+    """Word timestamps -> karaoke lines. Segment timestamps gave one
+    45s line with the hook repeated ~12x; split on pauses, length and
+    sentence punctuation instead."""
+    lines, cur, cur_start, prev_end = [], [], None, None
+    def flush():
+        if cur:
+            lines.append({"time": _clamp_float(cur_start, 0, 86400, 0),
+                          "text": " ".join(cur)[:500]})
+    for w in words[:8000]:
+        if not isinstance(w, dict):
+            continue
+        word = str(w.get("word") or "").strip()
+        start = _clamp_float(w.get("start"), 0, 86400, -1)
+        end = _clamp_float(w.get("end"), 0, 86400, start)
+        if not word or start < 0:
+            continue
+        if cur and (start - (prev_end or start) > 1.0
+                    or len(cur) >= 7
+                    or start - cur_start > 6):
+            flush(); cur, cur_start = [], None
+        if cur_start is None:
+            cur_start = start
+        cur.append(word)
+        prev_end = end
+        if word.endswith((".", "!", "?", "।", "॥", "۔")) and len(cur) >= 3:
+            flush(); cur, cur_start = [], None
+    flush()
+    return lines
 
 def groq_whisper_lines(audio_path, duration=0, title="", artist="",
                        cancel_check=None):
@@ -1161,8 +1435,12 @@ def groq_whisper_lines(audio_path, duration=0, title="", artist="",
                 log("groq whisper: file too large even compressed")
                 return []
             src = tmp
+        lang = detect_lyrics_language(title, artist)
+        # Turbo is distilled and noticeably worse on Hindi/Punjabi;
+        # full large-v3 in the cloud is still seconds. Env overrides.
         model = (os.environ.get("GROQ_WHISPER_MODEL", "").strip()
-                 or "whisper-large-v3-turbo")
+                 or ("whisper-large-v3" if lang and lang != "en"
+                     else "whisper-large-v3-turbo"))
         boundary = "----discoteca" + hashlib.sha256(os.urandom(16)).hexdigest()
         def field(name, value):
             return ("--%s\r\nContent-Disposition: form-data; name=\"%s\""
@@ -1170,8 +1448,16 @@ def groq_whisper_lines(audio_path, duration=0, title="", artist="",
         body = field("model", model)
         body += field("response_format", "verbose_json")
         body += field("timestamp_granularities[]", "segment")
+        body += field("timestamp_granularities[]", "word")
         body += field("temperature", "0")
-        prompt = (clean_title(title) + " " + clean_artist(artist)).strip()
+        if lang:
+            body += field("language", lang)
+        # Prompt in the song's own script: Whisper mirrors it, which is
+        # what stops Hindi coming back in English letters.
+        prompt = _LANG_PROMPTS.get(lang, "")
+        name = (clean_title(title) + " " + clean_artist(artist)).strip()
+        if name and not lang:
+            prompt = name
         if prompt:
             body += field("prompt", prompt[:200])
         body += ("--%s\r\nContent-Disposition: form-data; name=\"file\"; "
@@ -1212,7 +1498,12 @@ def groq_whisper_lines(audio_path, duration=0, title="", artist="",
         if "info" not in result:
             log("groq whisper failed:", str(result.get("err"))[:300])
             return []
+        lines = _lines_from_words(result["info"].get("words") or [])
         segs = result["info"].get("segments") or []
+        if lines:
+            log("groq whisper: %d lines in %.0fs (model %s, lang %s)"
+                % (len(lines), mono() - started, model, lang or "auto"))
+            return lines[:1000]
         lines = []
         for s in segs[:1000]:
             if not isinstance(s, dict):
@@ -1225,8 +1516,8 @@ def groq_whisper_lines(audio_path, duration=0, title="", artist="",
                 continue
             lines.append({"time": _clamp_float(s.get("start"), 0, 86400, 0),
                           "text": text[:500]})
-        log("groq whisper: %d lines in %.0fs (model %s)"
-            % (len(lines), mono() - started, model))
+        log("groq whisper: %d lines in %.0fs (model %s, lang %s)"
+            % (len(lines), mono() - started, model, lang or "auto"))
         return lines
     except Exception as e:
         log("groq whisper failed:", str(e)[:200])
@@ -1953,12 +2244,16 @@ def _valid_lyrics_data(raw, allow_none=False):
             # before a Groq key existed) say "none" for songs that do
             # have lyrics: only trust records from the current builder,
             # and only if Groq was tried when a key is configured.
-            if d.get("lyrics_v") != 2:
+            if d.get("lyrics_v") != 5:
                 return False
             if _groq_key() and not d.get("groq_tried"):
                 return False
             fetched = _clamp_float(d.get("fetched_at"), 0, 4102444800, 0)
             return 0 <= time.time() - fetched < LYRICS_NONE_TTL_S
+        if d.get("lyrics_v") != 5:
+            # Old records may be Roman-script Groq guesses or the wrong
+            # version's LRCLIB lyrics (original vs cover): rebuild.
+            return False
         def _time_ok(v):
             return v is None or (isinstance(v, (int, float)) and not isinstance(v, bool)
                                  and v == v and abs(v) != float("inf") and 0 <= v <= 86400)
@@ -2110,7 +2405,9 @@ def _build_lyrics(folder, sid, title, artist, duration, original, local):
                     _schedule_lyrics_retry(folder, sid, title, artist,
                                            duration, original, local)
                 else:
-                    lines, source = whisper_lines(original, cancel_check=lambda: not _relevant()), "whisper"
+                    lines, source = whisper_lines(
+                        original, cancel_check=lambda: not _relevant(),
+                        lang=detect_lyrics_language(title, artist)), "whisper"
                     if not lines:
                         source = "none"
             lines = lines[:600]  # a real song is nowhere near this; a hostile
@@ -2123,7 +2420,7 @@ def _build_lyrics(folder, sid, title, artist, duration, original, local):
                 payload = _dumps(
                     {"source": source, "synced": any(l.get("time") is not None for l in lines),
                      "lines": lines, "fetched_at": time.time(),
-                     "lyrics_v": 2, "groq_tried": bool(_groq_key())})
+                     "lyrics_v": 5, "groq_tried": bool(_groq_key())})
                 if len(payload.encode("utf-8")) > 1900000:
                     # Oversize lyrics would 404 forever and rebuild every
                     # play: strip enrichment, then truncate lines.
@@ -2132,7 +2429,7 @@ def _build_lyrics(folder, sid, title, artist, duration, original, local):
                     payload = _dumps({"source": source, "synced": any(
                         l.get("time") is not None for l in lines),
                         "lines": lines[:300], "fetched_at": time.time(),
-                        "lyrics_v": 2, "groq_tried": bool(_groq_key())})
+                        "lyrics_v": 5, "groq_tried": bool(_groq_key())})
                 atomic_write(lyrics_file, payload)
                 log("lyrics ready", sid, source, len(lines))
         except Exception as e:
